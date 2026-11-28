@@ -51,6 +51,11 @@ public sealed class MainViewModel : ObservableObject
     // read failed: the cycle may be running and nothing may treat it as off.
     private bool _calibrationStartUnverified;
 
+    // Whether the unverified state came from an unresolved stop (true) or an
+    // unresolved start (false): a later On == false resolves it with the
+    // matching message and, for a stop, the restore-warning check.
+    private bool _unverifiedFromStop;
+
     // The stop round trip in flight; a second caller awaits it instead of
     // starting a duplicate calibration:off or claiming "still on".
     private Task<bool>? _stopTask;
@@ -794,7 +799,7 @@ public sealed class MainViewModel : ObservableObject
                 // calibration:off is actually sent (a start resolving off
                 // consumes nothing). Concurrent AC events await the same stop
                 // task, so no duplicate round trip.
-                await StopCalibrationAsync("The power adapter was disconnected.");
+                await StopCalibrationAsync("The power adapter was disconnected.", fromAc: true);
             }
         }
         catch (OperationCanceledException)
@@ -885,7 +890,49 @@ public sealed class MainViewModel : ObservableObject
 
         try
         {
-            await _client.SendCommandAsync("calibration:on", _shutdownTokenSource.Token);
+            // Whether the write may have reached the worker. Refusals that
+            // happen before the write release; anything after (timeout,
+            // provider failure, unexpected error) is decided from a snapshot.
+            try
+            {
+                await _client.SendCommandAsync("calibration:on", _shutdownTokenSource.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // Shutdown may release; nothing was confirmed as sent.
+                _powerRequest.Release();
+                return;
+            }
+            catch (BattCtlException exception) when (
+                exception.Error is BattCtlError.MailboxBusy
+                    or BattCtlError.NotInstalled
+                    or BattCtlError.TaskStartFailed
+                    or BattCtlError.CalibrationRefused
+                    or BattCtlError.Unsupported
+                    or BattCtlError.BadRequest)
+            {
+                // Refusals that happen before the write: nothing was sent.
+                _powerRequest.Release();
+                if (exception.Error == BattCtlError.CalibrationRefused)
+                {
+                    CalibrationWarningIsError = false;
+                    CalibrationWarningText = exception.Message;
+                }
+                else
+                {
+                    CalibrationWarningIsError = true;
+                    CalibrationWarningText = $"Calibration could not be started: {exception.Message}";
+                }
+
+                return;
+            }
+            catch
+            {
+                // Timeout, provider failure, or an unexpected send error: the
+                // command may still have been written to the worker, so the
+                // request stays held and the snapshot decides.
+            }
+
             var snapshot = await ReadSnapshotQuietly();
             var confirmedOn = snapshot?.Calibration?.On;
 
@@ -907,6 +954,7 @@ public sealed class MainViewModel : ObservableObject
                 // Unknown (unreadable snapshot or degraded calibration object):
                 // mark unverified BEFORE applying so the reconcile cannot end
                 // the session, then keep request/session/timer.
+                _unverifiedFromStop = false;
                 _calibrationStartUnverified = true;
                 if (snapshot is not null)
                 {
@@ -939,25 +987,19 @@ public sealed class MainViewModel : ObservableObject
         }
         catch (OperationCanceledException)
         {
-            _powerRequest.Release();
-        }
-        catch (BattCtlException exception) when (exception.Error == BattCtlError.CalibrationRefused)
-        {
-            _powerRequest.Release();
-            CalibrationWarningIsError = false;
-            CalibrationWarningText = exception.Message;
-        }
-        catch (BattCtlException exception)
-        {
-            _powerRequest.Release();
-            CalibrationWarningIsError = true;
-            CalibrationWarningText = $"Calibration could not be started: {exception.Message}";
+            // Shutdown during the confirming read; Dispose releases the request.
         }
         catch (Exception exception)
         {
-            _powerRequest.Release();
+            // Unexpected failure of the post-send decision: the write may be
+            // in flight, so the request stays held and the unverified state
+            // keeps the session and timer until a snapshot resolves it.
+            _unverifiedFromStop = false;
+            _calibrationStartUnverified = true;
+            _calibrationSession.Begin(startedLocally: true);
+            StartCalibrationTimer();
             CalibrationWarningIsError = true;
-            CalibrationWarningText = $"Unexpected error: {exception.Message}";
+            CalibrationWarningText = $"Calibration start could not be verified: {exception.Message}";
         }
         finally
         {
@@ -968,44 +1010,52 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    // A second caller (tray, quit dialog, AC loss) awaits the same round trip
+    // A second caller (tray, quit dialog, AC loss) joins the same round trip
     // instead of queueing a duplicate calibration:off or claiming "still on".
-    public async Task<bool> StopCalibrationAsync(string? reason = null)
+    // The loop re-checks after awaiting a pending start: several callers may
+    // be parked on one calibration:on, and only the first to observe it
+    // settled creates the stop; the rest join it.
+    public async Task<bool> StopCalibrationAsync(string? reason = null, bool fromAc = false)
     {
-        var inFlight = _stopTask;
-        if (inFlight is not null && !inFlight.IsCompleted)
+        while (true)
         {
-            return await inFlight;
-        }
-
-        // An in-flight calibration:on has already been written to the worker;
-        // await it BEFORE any early return so every caller (tray, AC, quit)
-        // waits for the start to settle before a stop is decided.
-        var pendingStart = _startTask;
-        if (pendingStart is not null && !pendingStart.IsCompleted)
-        {
-            try
+            var inFlight = _stopTask;
+            if (inFlight is not null && !inFlight.IsCompleted)
             {
-                await pendingStart;
+                return await inFlight;
             }
-            catch
+
+            var pendingStart = _startTask;
+            if (pendingStart is not null && !pendingStart.IsCompleted)
             {
-                // The start reports its own outcome; the stop proceeds.
+                try
+                {
+                    await pendingStart;
+                }
+                catch
+                {
+                    // The start reports its own outcome; the stop proceeds.
+                }
+
+                // Loop: the start settled, re-check for a stop that a parallel
+                // caller created in the meantime.
+                continue;
             }
-        }
 
-        // Re-read after the start settled: it may have confirmed on, turned
-        // unverified, or failed outright.
-        if (!IsCalibrationActive && !_calibrationStartUnverified)
-        {
-            return true;
-        }
+            // The start settled (or none was in flight): it may have confirmed
+            // on, turned unverified, or failed outright.
+            if (!IsCalibrationActive && !_calibrationStartUnverified)
+            {
+                return true;
+            }
 
-        _stopTask = StopCoreAsync(reason);
-        return await _stopTask;
+            var stop = StopCoreAsync(reason, fromAc);
+            _stopTask = stop;
+            return await stop;
+        }
     }
 
-    private async Task<bool> StopCoreAsync(string? reason)
+    private async Task<bool> StopCoreAsync(string? reason, bool fromAc)
     {
         _calibrationStopInFlight = true;
         _calibrationPending = true;
@@ -1020,9 +1070,15 @@ public sealed class MainViewModel : ObservableObject
                 CalibrationWarningText = reason;
             }
 
-            // The AC auto-stop consumes its one attempt only when a command
-            // was actually sent; a start resolving off never consumes it.
-            _acStopFired = true;
+            // The AC auto-stop consumes its one attempt only when an AC-driven
+            // stop actually sends; a manual, tray, or quit stop never consumes
+            // it, so a manual stop that leaves calibration on does not block
+            // the next unplug's auto-stop.
+            if (fromAc)
+            {
+                _acStopFired = true;
+            }
+
             try
             {
                 await _client.SendCommandAsync("calibration:off", _shutdownTokenSource.Token);
@@ -1048,6 +1104,7 @@ public sealed class MainViewModel : ObservableObject
                     ApplySnapshot(snapshot, persist: true);
                 }
 
+                _unverifiedFromStop = true;
                 _calibrationStartUnverified = true;
                 CalibrationWarningIsError = true;
                 CalibrationWarningText =
@@ -1362,16 +1419,36 @@ public sealed class MainViewModel : ObservableObject
         else if (!IsCalibrationActive && _calibrationStartUnverified &&
                  snapshot.Calibration is not null && snapshot.Calibration.On == false)
         {
-            // Only an explicit false resolves the unverified start as off. A
-            // null/degraded calibration object stays unverified.
+            // Only an explicit false resolves the unverified state as off. A
+            // null/degraded calibration object stays unverified. The message
+            // depends on whether a start or a stop was unresolved; a resolved
+            // stop also re-checks the saved-limit restore.
             _calibrationStartUnverified = false;
             _powerRequest.Release();
             _calibrationSession.End();
             StopCalibrationTimer();
             _acOffStreak = 0;
-            CalibrationWarningIsError = true;
-            CalibrationWarningText =
-                "The worker accepted the start, but the firmware reports calibration as off.";
+
+            if (_unverifiedFromStop)
+            {
+                if (snapshot.Desired != snapshot.LimitOn)
+                {
+                    CalibrationWarningIsError = true;
+                    CalibrationWarningText =
+                        "Calibration is off, but the saved charge limit was not restored. Re-apply it from Settings.";
+                }
+                else
+                {
+                    CalibrationWarningIsError = false;
+                    CalibrationWarningText = null;
+                }
+            }
+            else
+            {
+                CalibrationWarningIsError = true;
+                CalibrationWarningText =
+                    "The worker accepted the start, but the firmware reports calibration as off.";
+            }
         }
         else if (!IsCalibrationActive && !_calibrationStartUnverified && _calibrationSession.Active &&
                  snapshot.Calibration is not null && snapshot.Calibration.On == false)
