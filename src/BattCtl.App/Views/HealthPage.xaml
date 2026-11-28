@@ -19,6 +19,13 @@
             <StackPanel Spacing="20"
                         Visibility="{x:Bind ViewModel.ShowContent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
 
+                <!-- Battery calibration -->
+                <Border x:Name="CalibrationCard"
+                        Style="{StaticResource CardBorderStyle}"
+                        Visibility="{x:Bind ViewModel.ShowCalibrationCard, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <StackPanel x:Name="CalibrationCardContent" Spacing="10" />
+                </Border>
+
                 <!-- Capacity and wear -->
                 <Border Style="{StaticResource CardBorderStyle}">
                     <StackPanel Spacing="10">

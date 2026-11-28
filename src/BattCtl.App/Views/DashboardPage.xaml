@@ -68,6 +68,17 @@
                                               Toggled="LimitSwitch_Toggled" />
                             </StackPanel>
                         </Grid>
+                        
+                        <!-- Calibration notice -->
+                        <StackPanel x:Name="CalibrationNotice"
+                                    Spacing="10"
+                                    Visibility="{x:Bind ViewModel.IsCalibrationActive, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <TextBlock Text="Paused while battery calibration is running"
+                                       Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                            <Button Content="View calibration"
+                                    Click="ViewCalibration_Click" />
+                        </StackPanel>
+
                         <Button Content="Check again"
                                 HorizontalAlignment="Left"
                                 Click="CheckAgain_Click"

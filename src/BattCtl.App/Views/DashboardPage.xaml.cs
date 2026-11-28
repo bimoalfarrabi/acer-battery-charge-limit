@@ -207,6 +207,11 @@ public sealed partial class DashboardPage : Page
         ViewModel.DismissGpuMessage();
     }
 
+    private void ViewCalibration_Click(object sender, RoutedEventArgs e)
+    {
+        App.MainWindow?.NavigateTo(typeof(BattCtl.App.Views.HealthPage));
+    }
+
     private void CheckAgain_Click(object sender, RoutedEventArgs e)
     {
         _ = ViewModel.RefreshAsync();
