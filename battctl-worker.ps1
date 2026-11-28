@@ -17,11 +17,23 @@ param(
 
     Mailbox (C:\ProgramData\battctl\mailbox):
         request.txt : "<nonce>|<command>"
-                      command in {status,on,off,toggle,snapshot,gpu:status,gpu:on,gpu:off}
+                      command in {status,on,off,toggle,snapshot,calibration:on,
+                                  calibration:off,calibration:status,
+                                  gpu:status,gpu:on,gpu:off}
         result.txt  : "<nonce>|<exitcode>" NL <message lines...>
 
     Exit: 0 ok | 1 wmi/provider failure | 2 feature absent (or no NVIDIA dGPU for gpu:*)
           | 4 bad request | 5 refused by a GPU safety guard (gpu:* commands)
+          | 6 refused while a battery calibration cycle is running
+
+    Firmware access is serialized with the Global\battctl-firmware mutex
+    (Invoke-FirmwareLocked): every BatteryControl read-modify-write and the
+    snapshot/status control read hold it, so a mailbox command and a direct
+    boot/restore run can never interleave their read-modify-write pairs.
+    Its bounded 10 s wait keeps every path inside the task's 60 s cap.
+
+    Snapshot schema 4 adds a "calibration" object
+    (supported / on / startedAt, startedAt always null in v1).
 #>
 $ErrorActionPreference = 'Stop'
 
@@ -77,6 +89,51 @@ function Read-Limit {
 function Write-Limit([int]$on) {
     $r = $bc.SetBatteryHealthControl([byte]1, [byte]1, [byte]$on, [byte[]]@(0, 0, 0, 0, 0))
     return ([int]$r.uReturn -eq 0)
+}
+function Write-Calibration([bool]$on) {
+    # Mask 2 is the calibration bit; status byte 1 starts the firmware cycle,
+    # 0 stops it. Deliberately a separate call from Write-Limit so a calibration
+    # write can never carry the limit bit.
+    $statusByte = 0
+    if ($on) { $statusByte = 1 }
+    $r = $bc.SetBatteryHealthControl([byte]1, [byte]2, [byte]$statusByte, [byte[]]@(0, 0, 0, 0, 0))
+    return ([int]$r.uReturn -eq 0)
+}
+function Read-Control {
+    # One GetBatteryHealthControlStatus call covering both firmware bits. The
+    # single-bit Read-Limit stays for the non-calibration paths.
+    try {
+        $r = $bc.GetBatteryHealthControlStatus([byte]1, [byte]1, [byte[]]@(0, 0))
+        if ([int]$r.uReturn[0] -ne 0) { return $null }
+        $statusBytes = [byte[]]@($r.uFunctionStatus[0], $r.uFunctionStatus[1], $r.uFunctionStatus[2],
+            $r.uFunctionStatus[3], $r.uFunctionStatus[4])
+        return [pscustomobject]@{
+            Ok = $true
+            HealthOn = ([int]$statusBytes[0] -eq 1)
+            CalibrationOn = ([int]$statusBytes[1] -eq 1)
+            CalibrationSupported = (([int]$r.uFunctionList -band 2) -ne 0)
+            FunctionList = [int]$r.uFunctionList
+            FunctionStatus = $statusBytes
+        }
+    } catch { return $null }
+}
+function Invoke-FirmwareLocked([scriptblock]$Body) {
+    # Serializes every BatteryControl read-modify-write. AbandonedMutexException
+    # counts as acquired: a dead previous holder left the firmware state valid,
+    # refusing the command here would block it forever. Timeout throws so the
+    # caller's normal failure path reports it (exit 1); the bounded wait keeps
+    # every command inside the scheduled task's 60-second cap.
+    $mutex = New-Object System.Threading.Mutex($false, 'Global\battctl-firmware')
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne([TimeSpan]::FromSeconds(10)) }
+        catch [System.Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw 'timed out waiting for the firmware mutex' }
+        return & $Body
+    } finally {
+        if ($held) { $null = $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
 function Describe([int]$s) {
     if ($s -eq 1) { return 'ON  (charge limited to 80%)' }
@@ -460,19 +517,32 @@ function Get-SnapshotJson([bool]$supported) {
     } catch { $installedAt = $null }
 
     $limitOn = $null
+    $calibration = [ordered]@{
+        supported = $false
+        on = $null
+        startedAt = $null
+    }
     if ($supported) {
-        try {
-            $limitValue = Read-Limit
-            if ($null -ne $limitValue) { $limitOn = ([int]$limitValue -eq 1) }
-        } catch { $limitOn = $null }
+        # One control read under the firmware lock so a mailbox command or a
+        # direct restore run cannot interleave with it. A failed read leaves
+        # limitOn null and calibration degraded (supported false, on null), the
+        # same shape as the provider-missing payload below.
+        $control = $null
+        try { $control = Invoke-FirmwareLocked { Read-Control } } catch { $control = $null }
+        if ($null -ne $control) {
+            $limitOn = $control.HealthOn
+            $calibration.supported = $control.CalibrationSupported
+            $calibration.on = $control.CalibrationOn
+        }
     }
 
     $battery = Get-BatteryTelemetry
     $snapshot = [ordered]@{
-        schema = 3
+        schema = 4
         limitOn = $limitOn
         desired = $desiredValue
         supported = [bool]$supported
+        calibration = $calibration
         battery = $battery
         gpu = (Get-GpuSnapshotObject)
         restoreLog = $restoreEntries
@@ -595,7 +665,9 @@ if ($directMode) {
     if ($parts.Count -ge 1) { $nonce   = $parts[0].Trim() }
     if ($parts.Count -ge 2) { $command = $parts[1].Trim().ToLower() }
     if ($nonce -notmatch '^[0-9A-Za-z]{4,64}$' -or
-        @('status', 'on', 'off', 'toggle', 'snapshot', 'gpu:status', 'gpu:on', 'gpu:off') -notcontains $command) {
+        @('status', 'on', 'off', 'toggle', 'snapshot',
+          'calibration:on', 'calibration:off', 'calibration:status',
+          'gpu:status', 'gpu:on', 'gpu:off') -notcontains $command) {
         Say 'ERROR: malformed request.'
         Emit $nonce 4
     }
@@ -659,28 +731,45 @@ if ($command -eq 'snapshot') {
 }
 
 if ($directMode -and $command -eq 'restore') {
-    $actual = $null
-    try { $actual = Read-Limit } catch { $actual = $null }
-    if ($null -eq $actual) {
-        Direct-Exit 1 'could not read current state for restore'
+    # The whole read-compare-write-verify cycle holds the firmware lock; the
+    # 700 ms read-back sleep stays inside it. Direct-Exit unwinds through
+    # Invoke-FirmwareLocked's finally, so the mutex is released on every exit.
+    # A normal throw (e.g. the bounded mutex wait timing out) becomes exit 1.
+    try {
+        Invoke-FirmwareLocked {
+        $restoreControl = Read-Control
+        if ($null -eq $restoreControl) {
+            Direct-Exit 1 'could not read control state for restore'
+        }
+        if ($restoreControl.CalibrationOn) {
+            # The running cycle writes the limit itself when it finishes;
+            # restoring over it mid-cycle would fight the firmware.
+            Direct-Exit 0 'skipped: battery calibration is on'
+        }
+        $actual = 0
+        if ($restoreControl.HealthOn) { $actual = 1 }
+        if ($actual -eq $desired) {
+            Direct-Exit 0 'already at desired state'
+        }
+        $writeOk = $false
+        try { $writeOk = Write-Limit $desired } catch { $writeOk = $false }
+        if (-not $writeOk) {
+            Direct-Exit 1 ('restore write failed for ' + (Describe $desired))
+        }
+        Start-Sleep -Milliseconds 700
+        $readBack = $null
+        try { $readBack = Read-Limit } catch { $readBack = $null }
+        if ($null -eq $readBack) {
+            Direct-Exit 1 'restore wrote value but read-back failed'
+        }
+        if ($readBack -ne $desired) {
+            Direct-Exit 1 ('restore mismatch: wanted ' + (Describe $desired) + ', got ' + (Describe $readBack))
+        }
+        Direct-Exit 0 ('restored desired state: ' + (Describe $readBack))
     }
-    if ($actual -eq $desired) {
-        Direct-Exit 0 'already at desired state'
+    } catch {
+        Direct-Exit 1 ('restore failed: ' + $_.Exception.Message)
     }
-    $writeOk = $false
-    try { $writeOk = Write-Limit $desired } catch { $writeOk = $false }
-    if (-not $writeOk) {
-        Direct-Exit 1 ('restore write failed for ' + (Describe $desired))
-    }
-    Start-Sleep -Milliseconds 700
-    try { $actual = Read-Limit } catch { $actual = $null }
-    if ($null -eq $actual) {
-        Direct-Exit 1 'restore wrote value but read-back failed'
-    }
-    if ($actual -ne $desired) {
-        Direct-Exit 1 ('restore mismatch: wanted ' + (Describe $desired) + ', got ' + (Describe $actual))
-    }
-    Direct-Exit 0 ('restored desired state: ' + (Describe $actual))
 }
 
 # GPU dispatch. Must sit before Read-Limit below: $bc is $null on this path and a
@@ -690,63 +779,246 @@ if ($command -like 'gpu:*') {
     Invoke-GpuCommand $command
 }
 
-$before = $null
-if ($command -ne 'snapshot') {
-    try { $before = Read-Limit } catch { $before = $null }
-}
-
-switch ($command) {
-    'status' {
-        $now = Read-Limit
-        if ($null -eq $now) {
-            if ($directMode) { Direct-Exit 1 'could not read charge-limit status' }
-            Say 'ERROR: could not read charge-limit status.'; Emit $nonce 1
+# ---------------- calibration -------------------------------------------------
+# Mailbox-only commands (the -Action ValidateSet deliberately stays without
+# them). Every branch below terminates via Emit/Direct-Exit, so a calibration
+# command can never fall through to the charge-limit write section.
+if ($command -like 'calibration:*') {
+    if ($command -eq 'calibration:status') {
+        # Read-only: reports both bits, never refuses.
+        $control = $null
+        try { $control = Invoke-FirmwareLocked { Read-Control } } catch { $control = $null }
+        if ($null -eq $control) {
+            if ($directMode) { Direct-Exit 1 'could not read control state' }
+            Say 'ERROR: could not read control state.'; Emit $nonce 1
         }
-        $statusMessage = 'Battery Charge Limit: ' + (Describe $now)
-        if ($directMode) { Direct-Exit 0 $statusMessage }
-        Say $statusMessage
+        $savedWord = 'none'
+        try {
+            $savedText = [IO.File]::ReadAllText($DesiredPath)
+            if ($savedText.Trim() -match '^[01]$') {
+                $savedWord = if ([int]$savedText.Trim() -eq 1) { 'ON (80%)' } else { 'OFF (100%)' }
+            }
+        } catch { $savedWord = 'none' }
+        $calBit = 'OFF'; if ($control.CalibrationOn) { $calBit = 'ON' }
+        $line = ('Battery calibration: supported = {0}, cycle = {1}, limit = {2}, saved limit: {3}.' -f
+            $control.CalibrationSupported, $calBit, (Describe ([int]$control.HealthOn)), $savedWord)
+        if ($directMode) { Direct-Exit 0 $line }
+        Say $line
         Emit $nonce 0
     }
-    'on'  { $target = 1 }
-    'off' { $target = 0 }
-    'toggle' {
-        if ($null -eq $before) {
-            if ($directMode) { Direct-Exit 1 'could not read current state for toggle' }
-            Say 'ERROR: could not read current state for toggle.'; Emit $nonce 1
+
+    if ($command -eq 'calibration:on') {
+        # A normal throw (e.g. the bounded mutex wait timing out) becomes a
+        # written result with exit 1, never a silently dead worker.
+        try {
+            Invoke-FirmwareLocked {
+            $control = Read-Control
+            if ($null -eq $control) {
+                if ($directMode) { Direct-Exit 1 'could not read control state' }
+                Say 'ERROR: could not read control state.'; Emit $nonce 1
+            }
+            if (-not $control.CalibrationSupported) {
+                # Refusal, not failure: the firmware has no calibration bit.
+                if ($directMode) { Direct-Exit 6 'Battery calibration is not supported by this firmware.' }
+                Say 'ERROR: battery calibration is not supported by this firmware.'; Emit $nonce 6
+            }
+            if ($control.CalibrationOn) {
+                # Already running: no write, no metadata touch, no reset.
+                if ($directMode) { Direct-Exit 0 'Calibration is already on.' }
+                Say 'Calibration is already on.'
+                Emit $nonce 0
+            }
+            $telemetry = Get-BatteryTelemetry
+            if ($telemetry.present -ne $true) {
+                if ($directMode) { Direct-Exit 6 'Battery calibration needs a battery present; none was found.' }
+                Say 'ERROR: battery calibration needs a battery present; none was found.'; Emit $nonce 6
+            }
+            if ($telemetry.powerOnline -ne $true) {
+                if ($directMode) { Direct-Exit 6 'Battery calibration needs the charger plugged in.' }
+                Say 'ERROR: battery calibration needs the charger plugged in.'; Emit $nonce 6
+            }
+            $writeOk = $false
+            try { $writeOk = Write-Calibration $true } catch { $writeOk = $false }
+            if (-not $writeOk) {
+                if ($directMode) { Direct-Exit 1 'wrote calibration on but SetBatteryHealthControl returned failure' }
+                Say 'ERROR: SetBatteryHealthControl(calibration on) returned failure.'; Emit $nonce 1
+            }
+            Start-Sleep -Milliseconds 700
+            $verify = Read-Control
+            if ($null -eq $verify -or -not $verify.CalibrationOn) {
+                if ($directMode) { Direct-Exit 1 'wrote calibration on but read-back is not on' }
+                Say 'ERROR: wrote calibration on but read-back is not on.'; Emit $nonce 1
+            }
+            if ($directMode) { Direct-Exit 0 'Battery calibration: ON (firmware cycle running).' }
+            Say 'Battery calibration: ON (firmware cycle running).'
+            Emit $nonce 0
         }
-        if ($before -eq 1) { $target = 0 } else { $target = 1 }
+        } catch {
+            Say ('ERROR: ' + $_.Exception.Message)
+            Emit $nonce 1
+        }
+    }
+
+    if ($command -eq 'calibration:off') {
+        try {
+            Invoke-FirmwareLocked {
+            $control = Read-Control
+            if ($null -eq $control) {
+                # Unreadable control: refuse with no writes, the firmware state
+                # is unknown and a blind calibration-off could fight a cycle.
+                if ($directMode) { Direct-Exit 1 'could not read control state' }
+                Say 'ERROR: could not read control state.'; Emit $nonce 1
+            }
+            if ($control.CalibrationOn) {
+                $writeOk = $false
+                try { $writeOk = Write-Calibration $false } catch { $writeOk = $false }
+                if (-not $writeOk) {
+                    if ($directMode) { Direct-Exit 1 'SetBatteryHealthControl(calibration off) returned failure' }
+                    Say 'ERROR: SetBatteryHealthControl(calibration off) returned failure.'; Emit $nonce 1
+                }
+                Start-Sleep -Milliseconds 700
+                $verify = Read-Control
+                if ($null -eq $verify -or $verify.CalibrationOn) {
+                    # Cycle still running: do NOT restore the health mode now,
+                    # the firmware owns the limit bit until the cycle ends.
+                    if ($directMode) { Direct-Exit 1 'wrote calibration off but read-back is still on' }
+                    Say 'ERROR: wrote calibration off but read-back is still on.'; Emit $nonce 1
+                }
+                $control = $verify
+            }
+            # Calibration confirmed off. desired.txt decides the restore: only
+            # 0/1 counts, anything else is "no saved limit" and the health mode
+            # is left exactly as the firmware reports it.
+            $savedText = $null
+            try { $savedText = [IO.File]::ReadAllText($DesiredPath) } catch { $savedText = $null }
+            $saved = $null
+            if ($null -ne $savedText -and $savedText.Trim() -match '^[01]$') {
+                $saved = [int]$savedText.Trim()
+            }
+            if ($null -eq $saved) {
+                if ($directMode) { Direct-Exit 0 'Battery calibration: OFF. No saved limit to restore.' }
+                Say 'Battery calibration: OFF. No saved limit to restore.'
+                Emit $nonce 0
+            }
+            $healthNow = 0
+            if ($control.HealthOn) { $healthNow = 1 }
+            $savedWord = if ($saved -eq 1) { 'ON (80%)' } else { 'OFF (100%)' }
+            if ($healthNow -ne $saved) {
+                $restoreOk = $false
+                try { $restoreOk = Write-Limit $saved } catch { $restoreOk = $false }
+                if ($restoreOk) {
+                    Start-Sleep -Milliseconds 700
+                    $readBack = $null
+                    try { $readBack = Read-Limit } catch { $readBack = $null }
+                    if ($null -eq $readBack -or $readBack -ne $saved) { $restoreOk = $false }
+                }
+                if (-not $restoreOk) {
+                    # Exit 0 on purpose: calibration IS off; the app shows the
+                    # warning and its Retry calls calibration:off again.
+                    if ($directMode) { Direct-Exit 0 'WARNING: battery calibration is off, but the saved limit was not restored.' }
+                    Say 'WARNING: battery calibration is off, but the saved limit was not restored.'
+                    Emit $nonce 0
+                }
+            }
+            if ($directMode) { Direct-Exit 0 ('Battery calibration: OFF. Saved limit restored: ' + $savedWord + '.') }
+            Say ('Battery calibration: OFF. Saved limit restored: ' + $savedWord + '.')
+            Emit $nonce 0
+        }
+        } catch {
+            Say ('ERROR: ' + $_.Exception.Message)
+            Emit $nonce 1
+        }
     }
 }
 
-# Unconditional write, then read-back verify (catches silent "ret=0 but EC did not apply").
-if (-not (Write-Limit $target)) {
-    $writeError = 'ERROR: SetBatteryHealthControl(' + $target + ') returned failure.'
-    if ($directMode) { Direct-Exit 1 $writeError }
-    Say $writeError
-    Emit $nonce 1
+# ---------------- charge limit (status, on, off, toggle) ----------------------
+# 'on', 'off' and 'toggle' hold the firmware lock across the whole
+# read-lockout-write-verify-save cycle: the control read doubles as the
+# calibration lockout, so a mailbox calibration:on starting a cycle mid-write
+# can never interleave, and a running cycle refuses the write outright.
+if ($command -eq 'status') {
+    # Read-only, never refuses: reports the limit bit and the calibration bit.
+    $statusControl = $null
+    try { $statusControl = Invoke-FirmwareLocked { Read-Control } } catch { $statusControl = $null }
+    if ($null -eq $statusControl) {
+        if ($directMode) { Direct-Exit 1 'could not read charge-limit status' }
+        Say 'ERROR: could not read charge-limit status.'; Emit $nonce 1
+    }
+    $now = 0
+    if ($statusControl.HealthOn) { $now = 1 }
+    $calText = 'calibration: not supported'
+    if ($statusControl.CalibrationSupported) {
+        $calWord = 'OFF'
+        if ($statusControl.CalibrationOn) { $calWord = 'ON' }
+        $calText = 'calibration: ' + $calWord
+    }
+    $statusMessage = 'Battery Charge Limit: ' + (Describe $now) + ' | ' + $calText
+    if ($directMode) { Direct-Exit 0 $statusMessage }
+    Say $statusMessage
+    Emit $nonce 0
 }
-Start-Sleep -Milliseconds 700
-$after = Read-Limit
-if ($null -eq $after) {
-    if ($directMode) { Direct-Exit 1 'wrote value but read-back failed' }
-    Say 'ERROR: wrote value but read-back failed.'; Emit $nonce 1
-}
-if ($after -ne $target) {
-    $verifyError = 'ERROR: wrote ' + (Describe $target) + ' but read-back is ' + (Describe $after) + '.'
-    if ($directMode) { Direct-Exit 1 $verifyError }
-    Say $verifyError
-    Emit $nonce 1
-}
-$desiredSaveError = $null
-try { Save-DesiredState $target } catch { $desiredSaveError = $_.Exception.Message }
-if ($null -ne $desiredSaveError) {
-    if ($directMode) { Direct-Exit 1 ('could not save desired state: ' + $desiredSaveError) }
-    Say ('ERROR: could not save desired state: ' + $desiredSaveError)
-    Emit $nonce 1
-}
-$state = 'set'
-if ($null -ne $before -and $before -eq $target) { $state = 'already set' }
-$successMessage = 'Battery Charge Limit: ' + $state + ' -> ' + (Describe $after)
-if ($directMode) { Direct-Exit 0 $successMessage }
-Say $successMessage
-Emit $nonce 0
+
+if ($command -in @('on', 'off', 'toggle')) {
+    try {
+        Invoke-FirmwareLocked {
+        # Lockout read comes before the $before read, under the same lock:
+        # refusal is decided before any limit write is attempted.
+        $lockControl = Read-Control
+        if ($null -eq $lockControl) {
+            # Provider read failed: the existing failure exit (1), no write.
+            if ($directMode) { Direct-Exit 1 ('could not read current state for ' + $command) }
+            Say ('ERROR: could not read current state for ' + $command + '.'); Emit $nonce 1
+        }
+        if ($lockControl.CalibrationOn) {
+            # A running cycle owns the limit bit: no write, no desired.txt touch.
+            if ($directMode) { Direct-Exit 6 'Battery calibration is on. Stop it before changing the charge limit.' }
+            Say 'Battery calibration is on. Stop it before changing the charge limit.'
+            Emit $nonce 6
+        }
+        $before = 0
+        if ($lockControl.HealthOn) { $before = 1 }
+        $target = $null
+        if ($command -eq 'on') { $target = 1 }
+        if ($command -eq 'off') { $target = 0 }
+        if ($command -eq 'toggle') {
+            if ($before -eq 1) { $target = 0 } else { $target = 1 }
+        }
+
+        # Unconditional write, then read-back verify (catches silent "ret=0 but EC did not apply").
+        if (-not (Write-Limit $target)) {
+            $writeError = 'ERROR: SetBatteryHealthControl(' + $target + ') returned failure.'
+            if ($directMode) { Direct-Exit 1 $writeError }
+            Say $writeError
+            Emit $nonce 1
+        }
+        Start-Sleep -Milliseconds 700
+        $after = Read-Limit
+        if ($null -eq $after) {
+            if ($directMode) { Direct-Exit 1 'wrote value but read-back failed' }
+            Say 'ERROR: wrote value but read-back failed.'; Emit $nonce 1
+        }
+        if ($after -ne $target) {
+            $verifyError = 'ERROR: wrote ' + (Describe $target) + ' but read-back is ' + (Describe $after) + '.'
+            if ($directMode) { Direct-Exit 1 $verifyError }
+            Say $verifyError
+            Emit $nonce 1
+        }
+        $desiredSaveError = $null
+        try { Save-DesiredState $target } catch { $desiredSaveError = $_.Exception.Message }
+        if ($null -ne $desiredSaveError) {
+            if ($directMode) { Direct-Exit 1 ('could not save desired state: ' + $desiredSaveError) }
+            Say ('ERROR: could not save desired state: ' + $desiredSaveError)
+            Emit $nonce 1
+        }
+        $state = 'set'
+        if ($before -eq $target) { $state = 'already set' }
+        $successMessage = 'Battery Charge Limit: ' + $state + ' -> ' + (Describe $after)
+        if ($directMode) { Direct-Exit 0 $successMessage }
+        Say $successMessage
+        Emit $nonce 0
+        }
+        } catch {
+            Say ('ERROR: ' + $_.Exception.Message)
+            Emit $nonce 1
+        }
+    }
