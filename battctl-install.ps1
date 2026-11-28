@@ -45,6 +45,21 @@ if (-not $isAdmin -and -not $Quiet) {
     exit $p.ExitCode
 }
 
+# Blocks on a firmware-confirmed calibration cycle; an unreadable provider
+# warns and lets the install continue. The repo keeps the guard in installer\,
+# the Inno copy beside this script. stdout-only capture: no 2>&1, which with
+# $ErrorActionPreference = 'Stop' turns the guard's stderr warnings into a
+# terminating NativeCommandError.
+$GuardSrc = Join-Path $SourceDir 'installer\calibration-guard.ps1'
+if (-not (Test-Path $GuardSrc)) { $GuardSrc = Join-Path $SourceDir 'calibration-guard.ps1' }
+if (Test-Path $GuardSrc) {
+    $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GuardSrc
+    if ($LASTEXITCODE -eq 10) {
+        foreach ($line in @($guardOut)) { if ("$line".Trim() -ne '') { Say "$line" } }
+        exit 10
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 New-Item -ItemType Directory -Force -Path $Mailbox   | Out-Null
 New-Item -ItemType Directory -Force -Path $HistoryDir | Out-Null

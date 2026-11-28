@@ -40,6 +40,18 @@ $cliSrc     = Join-Path $repoRoot 'battctl.ps1'
 $cliDst     = 'C:\Program Files\battctl\battctl.ps1'
 $artifacts  = Join-Path $env:LOCALAPPDATA 'BattCtl\publish'
 
+# Blocks on a firmware-confirmed calibration cycle before publishing or
+# copying anything; an unreadable provider warns and lets the install continue.
+# stdout only, for the same ErrorActionPreference trap as in battctl-install.ps1.
+$guardSrc = Join-Path $repoRoot 'installer\calibration-guard.ps1'
+if (Test-Path $guardSrc) {
+    $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guardSrc
+    if ($LASTEXITCODE -eq 10) {
+        foreach ($line in @($guardOut)) { if ("$line".Trim() -ne '') { Write-Host $line } }
+        exit 10
+    }
+}
+
 Write-Host 'Publishing...'
 # mt.exe cannot read a UNC path, so artifacts must land on a local drive.
 & dotnet publish $project -c Release -p:Platform=x64 --artifacts-path $artifacts `

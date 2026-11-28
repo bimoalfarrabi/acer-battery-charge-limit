@@ -17,6 +17,18 @@ if ($KeepData -and $RemoveData) {
     exit 1
 }
 
+# Blocks on a firmware-confirmed calibration cycle before tasks are removed;
+# an unreadable provider warns and lets the uninstall continue. The guard sits
+# beside this script.
+$GuardSrc = Join-Path $PSScriptRoot 'calibration-guard.ps1'
+if (Test-Path $GuardSrc) {
+    $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GuardSrc
+    if ($LASTEXITCODE -eq 10) {
+        foreach ($line in @($guardOut)) { if ("$line".Trim() -ne '') { Write-Host $line } }
+        exit 10
+    }
+}
+
 Unregister-ScheduledTask -TaskName 'BattCtl' -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName 'BattCtlResume' -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName 'BattCtlHistory' -Confirm:$false -ErrorAction SilentlyContinue
