@@ -154,7 +154,7 @@ public sealed partial class MainWindow : Window
     // the window is. Settings needs no sampling otherwise.
     private void UpdateSampling()
     {
-        if (App.ViewModel?.IsCalibrationActive == true)
+        if (App.ViewModel?.IsCalibrationActive == true || App.ViewModel?.IsCalibrationUnverified == true)
         {
             App.ViewModel.Telemetry.SetSampling(true);
             return;

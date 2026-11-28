@@ -62,8 +62,21 @@ public partial class App : Application
             _tray.ToggleRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(
                 async () => await ViewModel.ToggleLimitFromTrayAsync());
             _tray.CalibrationOpenRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(ShowCalibration);
-            _tray.CalibrationStopRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(
-                async () => await ViewModel.StopCalibrationAsync("Stopped from the tray."));
+            _tray.CalibrationStopRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(async () =>
+            {
+                // The stop round trip can take a while and can throw (mailbox
+                // IO); show the window so the user sees progress, and never let
+                // the tray thread's exception reach the process.
+                ShowMainWindow();
+                try
+                {
+                    await ViewModel.StopCalibrationAsync("Stopped from the tray.");
+                }
+                catch (Exception exception)
+                {
+                    LogFatal("Tray calibration stop", exception);
+                }
+            });
         }
         catch (Exception exception)
         {
@@ -80,19 +93,25 @@ public partial class App : Application
                     _tray.SetTooltip(ViewModel.TrayTooltip);
                 }
 
-                if (eventArgs.PropertyName is "" or nameof(MainViewModel.IsCalibrationActive))
+                if (eventArgs.PropertyName is "" or nameof(MainViewModel.IsCalibrationActive)
+                    or nameof(MainViewModel.IsCalibrationUnverified)
+                    or nameof(MainViewModel.IsCalibrationPending))
                 {
-                    _tray.SetCalibrationActive(ViewModel.IsCalibrationActive);
+                    _tray.SetCalibrationActive(
+                        ViewModel.IsCalibrationActive || ViewModel.IsCalibrationUnverified);
                     _tray.SetLimitEnabled(ViewModel.LimitToggleEnabled);
                 }
             };
             _tray.SetTooltip(ViewModel.TrayTooltip);
-            _tray.SetCalibrationActive(ViewModel.IsCalibrationActive);
+            _tray.SetCalibrationActive(
+                ViewModel.IsCalibrationActive || ViewModel.IsCalibrationUnverified);
             _tray.SetLimitEnabled(ViewModel.LimitToggleEnabled);
         }
 
-        // Update install must never run while a firmware calibration is on.
-        UpdateService.CalibrationActiveProvider = () => ViewModel.IsCalibrationActive;
+        // Update install must never run while a firmware calibration is on —
+        // including an unverified start whose confirmation read has not landed.
+        UpdateService.CalibrationActiveProvider = () =>
+            ViewModel.IsCalibrationActive || ViewModel.IsCalibrationUnverified || ViewModel.IsCalibrationPending;
 
         // A second launch (or the single-instance redirect in Program) shows the
         // window; Program's own handler only calls Activate(), which cannot
@@ -138,7 +157,9 @@ public partial class App : Application
             return;
         }
 
-        if (!ViewModel.IsCalibrationActive)
+        // Pending covers an in-flight start or stop: a start already written to
+        // the worker can still turn calibration on, so quitting now is unsafe.
+        if (!ViewModel.IsCalibrationActive && !ViewModel.IsCalibrationUnverified && !ViewModel.IsCalibrationPending)
         {
             Quit();
             return;
@@ -175,13 +196,18 @@ public partial class App : Application
                     var stopped = await ViewModel.StopCalibrationAsync();
                     // StopCalibrationAsync decides from a fresh snapshot; only a
                     // fresh "still on" keeps the app alive.
-                    if (ViewModel.IsCalibrationActive)
+                    if (ViewModel.IsCalibrationActive || ViewModel.IsCalibrationUnverified)
                     {
+                        // Use exactly what the view model observed; never claim
+                        // the firmware "still reports on" when it may simply be
+                        // unreadable.
                         var error = new ContentDialog
                         {
                             XamlRoot = xamlRoot,
-                            Title = "Calibration is still on",
-                            Content = "The stop command was sent, but the firmware still reports calibration as on. BattCtl stays running so it can keep the machine awake.",
+                            Title = "Calibration could not be verified off",
+                            Content = ViewModel.HasCalibrationWarning && ViewModel.CalibrationWarningText is { } warning
+                                ? warning
+                                : "The stop could not be verified. BattCtl stays running so it can keep the machine awake.",
                             CloseButtonText = "OK",
                         };
                         await error.ShowAsync();
@@ -197,10 +223,12 @@ public partial class App : Application
                             Title = "Saved limit was not restored",
                             Content = "Calibration stopped, but the saved charge limit was not restored. Quit anyway, or keep BattCtl running to fix it from Settings?",
                             PrimaryButtonText = "Quit anyway",
-                            SecondaryButtonText = "Keep running",
-                            DefaultButton = ContentDialogButton.Secondary,
+                            CloseButtonText = "Keep running",
+                            DefaultButton = ContentDialogButton.Primary,
                         };
-                        if (await followUp.ShowAsync() == ContentDialogResult.Secondary)
+                        // Only the explicit Quit anyway tears down. Escape,
+                        // clicking outside, or Close keeps the app running.
+                        if (await followUp.ShowAsync() != ContentDialogResult.Primary)
                         {
                             return;
                         }
@@ -233,7 +261,7 @@ public partial class App : Application
         Environment.Exit(0);
     }
 
-    private static void LogFatal(string source, Exception? exception)
+    internal static void LogFatal(string source, Exception? exception)
     {
         try
         {

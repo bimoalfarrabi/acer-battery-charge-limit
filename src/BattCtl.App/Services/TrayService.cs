@@ -63,8 +63,8 @@ public sealed class TrayService : ITrayService, IDisposable
     private uint _taskbarCreatedMessage;
     private string _tooltip = "Battery Charge Limit";
     private bool _visible;
-    private bool _calibrationActive;
-    private bool _limitEnabled = true;
+    private volatile bool _calibrationActive;
+    private volatile bool _limitEnabled = true;
 
     public event Action? ToggleRequested;
     public event Action? ShowRequested;
