@@ -177,7 +177,7 @@ public partial class App : Application
             var dialog = new ContentDialog
             {
                 XamlRoot = xamlRoot,
-                Title = "Battery calibration is running",
+                Title = ViewModel.IsCalibrationActive ? "Battery calibration is running" : "Battery calibration is starting",
                 // A pending or unverified start may still turn the cycle on; a
                 // confirmed active one is definitely running.
                 Content = ViewModel.IsCalibrationActive

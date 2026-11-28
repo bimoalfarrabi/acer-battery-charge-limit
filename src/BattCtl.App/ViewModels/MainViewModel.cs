@@ -786,12 +786,14 @@ public sealed class MainViewModel : ObservableObject
                 _powerRequest.Release();
             }
 
-            if (CalibrationEngaged && !_calibrationStopInFlight &&
-                reading.PowerOnline == false && _acOffStreak >= 2 && !_acStopFired)
+            if (CalibrationEngaged && reading.PowerOnline == false &&
+                _acOffStreak >= 2 && !_acStopFired)
             {
-                // One stop attempt per AC-loss cycle; the next AC-true resets it.
-                // An unverified start on battery must auto-stop too.
-                _acStopFired = true;
+                // One stop attempt per AC-loss cycle; the next AC-true resets
+                // it. Not marked fired here: the flag is set only if a
+                // calibration:off is actually sent (a start resolving off
+                // consumes nothing). Concurrent AC events await the same stop
+                // task, so no duplicate round trip.
                 await StopCalibrationAsync("The power adapter was disconnected.");
             }
         }
@@ -864,6 +866,9 @@ public sealed class MainViewModel : ObservableObject
         _calibrationPendingIsStop = false;
         CalibrationWarningText = null;
         RaiseCalibrationProperties();
+        // Sampling and tray flags must turn on for a pending start now, not
+        // only when the round trip settles.
+        RaiseCalibrationEngagedChanged();
 
         // Acquire before the command: if the machine can be kept awake, the
         // cycle should start; if it cannot, nothing was sent.
@@ -874,6 +879,7 @@ public sealed class MainViewModel : ObservableObject
             CalibrationWarningText =
                 "Windows refused the keep-awake request, so calibration was not started. Try again.";
             RaiseCalibrationProperties();
+            RaiseCalibrationEngagedChanged();
             return;
         }
 
@@ -883,26 +889,50 @@ public sealed class MainViewModel : ObservableObject
             var snapshot = await ReadSnapshotQuietly();
             var confirmedOn = snapshot?.Calibration?.On;
 
-            // Only On == false is a confirmed "not running". Null (degraded or
-            // unreadable calibration object) is unknown: the cycle may be on,
-            // so the unverified state keeps the request, session and timer.
-            if (snapshot is null || confirmedOn is null || confirmedOn == true)
+            if (snapshot is not null && confirmedOn == true)
             {
-                _calibrationStartUnverified = true;
+                // Confirmed on: apply first (caches it, runs the external
+                // reconcile), then own the session as locally started. Active
+                // is true immediately.
+                ApplySnapshot(snapshot, persist: true);
+                _calibrationStartUnverified = false;
                 _calibrationSession.Begin(startedLocally: true);
                 StartCalibrationTimer();
-                CalibrationWarningIsError = false;
-                CalibrationWarningText = confirmedOn == true
-                    ? null
-                    : "Calibration start was sent, but its state could not be verified yet.";
+                CalibrationWarningText = null;
                 return;
             }
 
-            // confirmedOn == false: the worker accepted the start but the
-            // firmware reports calibration as off. Release and say so.
-            ApplySnapshot(snapshot, persist: true);
+            if (confirmedOn is null)
+            {
+                // Unknown (unreadable snapshot or degraded calibration object):
+                // mark unverified BEFORE applying so the reconcile cannot end
+                // the session, then keep request/session/timer.
+                _calibrationStartUnverified = true;
+                if (snapshot is not null)
+                {
+                    ApplySnapshot(snapshot, persist: true);
+                }
+
+                _calibrationSession.Begin(startedLocally: true);
+                StartCalibrationTimer();
+                CalibrationWarningIsError = false;
+                CalibrationWarningText =
+                    "Calibration start was sent, but its state could not be verified yet.";
+                return;
+            }
+
+            // confirmedOn == false (which requires a non-null snapshot): the
+            // worker accepted the start but the firmware reports calibration
+            // as off. Release and say so.
+            if (snapshot is not null)
+            {
+                ApplySnapshot(snapshot, persist: true);
+            }
+
             _powerRequest.Release();
             _calibrationStartUnverified = false;
+            // Error-styled on purpose (Task 5 owns the styling): a start that
+            // did not take effect is a fault, not a status note.
             CalibrationWarningIsError = true;
             CalibrationWarningText =
                 "The worker accepted the start, but the firmware reports calibration as off.";
@@ -948,14 +978,9 @@ public sealed class MainViewModel : ObservableObject
             return await inFlight;
         }
 
-        // Unverified counts as engaged: the start command may have taken effect.
-        if (!IsCalibrationActive && !_calibrationStartUnverified)
-        {
-            return true;
-        }
-
         // An in-flight calibration:on has already been written to the worker;
-        // await it so this stop cannot race the start and quit mid-start.
+        // await it BEFORE any early return so every caller (tray, AC, quit)
+        // waits for the start to settle before a stop is decided.
         var pendingStart = _startTask;
         if (pendingStart is not null && !pendingStart.IsCompleted)
         {
@@ -995,6 +1020,9 @@ public sealed class MainViewModel : ObservableObject
                 CalibrationWarningText = reason;
             }
 
+            // The AC auto-stop consumes its one attempt only when a command
+            // was actually sent; a start resolving off never consumes it.
+            _acStopFired = true;
             try
             {
                 await _client.SendCommandAsync("calibration:off", _shutdownTokenSource.Token);
@@ -1345,11 +1373,12 @@ public sealed class MainViewModel : ObservableObject
             CalibrationWarningText =
                 "The worker accepted the start, but the firmware reports calibration as off.";
         }
-        else if (!IsCalibrationActive && _calibrationSession.Active &&
+        else if (!IsCalibrationActive && !_calibrationStartUnverified && _calibrationSession.Active &&
                  snapshot.Calibration is not null && snapshot.Calibration.On == false)
         {
-            // The worker itself reports the cycle ended (CLI, firmware timeout);
-            // reconcile the session without a Stop round trip.
+            // The worker itself reports the cycle ended (CLI, firmware
+            // timeout); reconcile the session without a Stop round trip. An
+            // unverified start is handled by the branch above instead.
             _powerRequest.Release();
             _calibrationSession.End();
             StopCalibrationTimer();
@@ -1358,7 +1387,10 @@ public sealed class MainViewModel : ObservableObject
 
         if (IsCalibrationActive != wasActive || _calibrationStartUnverified != wasUnverified)
         {
-            CalibrationActiveChanged?.Invoke(IsCalibrationActive);
+            // Argument is the engaged state at both sites; MainWindow's
+            // listener and the tray flags read it as "calibration relevance
+            // changed", not as the raw active value.
+            CalibrationActiveChanged?.Invoke(CalibrationEngaged);
         }
 
         if (CalibrationEngaged != wasEngaged)
