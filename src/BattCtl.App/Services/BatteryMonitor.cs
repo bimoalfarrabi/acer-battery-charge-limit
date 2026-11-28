@@ -3,8 +3,10 @@ using Microsoft.UI.Dispatching;
 using Windows.Devices.Power;
 using Windows.System.Power;
 // Aliased: both SDKs ship a PowerManager, and only the App SDK one carries
-// the suspend/resume notification.
+// the suspend/resume notification. The enum is aliased too, so the
+// Microsoft.Windows.System.Power namespace itself stays unimported.
 using AppPowerManager = Microsoft.Windows.System.Power.PowerManager;
+using AppSystemSuspendStatus = Microsoft.Windows.System.Power.SystemSuspendStatus;
 
 namespace BattCtl.App.Services;
 
@@ -85,8 +87,12 @@ public sealed class BatteryMonitor : IDisposable
     public event EventHandler? Resumed;
 
     // Both resume paths funnel through one coalesced raise: the OS event and
-    // the wall-gap fallback can both signal the same resume.
-    private DateTime _lastResumedRaise = DateTime.MinValue;
+    // the wall-gap fallback can both signal the same resume. TickCount64 is
+    // monotonic and keeps counting through sleep, so an NTP wall step can
+    // neither swallow a real resume nor fake a duplicate; half of MinValue as
+    // the start value keeps the first subtraction from overflowing.
+    private const int ResumeCoalesceWindowMs = 2000;
+    private long _lastResumedTick = long.MinValue / 2;
 
     // Subscribes the OS events and creates the 1 Hz staleness timer. The timer
     // runs until SetSampling(false) stops it, so the dashboard is live from
@@ -197,10 +203,28 @@ public sealed class BatteryMonitor : IDisposable
 
     private void OnReportUpdated(Battery sender, object args) => RequestDispatch();
 
-    // App SDK power events arrive off-thread; the raise itself must run on
-    // the dispatcher, after the refresh.
-    private void OnSystemSuspendStatusChanged(object? sender, object args) =>
+    // App SDK power events arrive off-thread, and the same event fires for
+    // suspend entry. Only the resume states may reach the raise; Entering is
+    // ignored so a suspend never looks like a resume.
+    private void OnSystemSuspendStatusChanged(object? sender, object args)
+    {
+        AppSystemSuspendStatus status;
+        try
+        {
+            status = AppPowerManager.SystemSuspendStatus;
+        }
+        catch
+        {
+            return;
+        }
+
+        if (status is not (AppSystemSuspendStatus.AutoResume or AppSystemSuspendStatus.ManualResume))
+        {
+            return;
+        }
+
         _dispatcher.TryEnqueue(RaiseResumed);
+    }
 
     // UI thread only. Refresh first, then raise, so handlers reconcile
     // against fresh telemetry. A second signal within the window is the same
@@ -212,13 +236,13 @@ public sealed class BatteryMonitor : IDisposable
             return;
         }
 
-        var now = DateTime.UtcNow;
-        if (now - _lastResumedRaise < TimeSpan.FromSeconds(2))
+        var now = Environment.TickCount64;
+        if (now - _lastResumedTick < ResumeCoalesceWindowMs)
         {
             return;
         }
 
-        _lastResumedRaise = now;
+        _lastResumedTick = now;
         Refresh();
         Resumed?.Invoke(this, EventArgs.Empty);
     }
