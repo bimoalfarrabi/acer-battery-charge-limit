@@ -108,15 +108,22 @@ public sealed partial class HealthPage : Page
     private void UpdateCalibrationCard()
     {
         var engaged = ViewModel.CalibrationEngaged;
+        var hasWarning = ViewModel.HasCalibrationWarning;
+        var cardSupported = ViewModel.ShowCalibrationCard && ViewModel.ShowContent;
         var transitionedToEngaged = engaged && !_wasEngaged;
         _wasEngaged = engaged;
 
-        // Keep the card visible whenever engaged so the Stop affordance stays
-        // reachable even if telemetry or a snapshot is degraded.
-        var visible = engaged || (ViewModel.ShowCalibrationCard && ViewModel.ShowContent);
+        // Keep the card visible whenever engaged (Stop stays reachable on a
+        // degraded snapshot), whenever a warning is waiting to be read or
+        // dismissed, or whenever calibration is supported on a healthy page.
+        var visible = engaged || hasWarning || cardSupported;
         CalibrationCard.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
 
-        CalibrationIdlePanel.Visibility = engaged ? Visibility.Collapsed : Visibility.Visible;
+        // In the warning-only degraded state (!engaged && !cardSupported),
+        // collapse both inner panels so only CalibrationWarningBar renders
+        // rather than a disabled idle card.
+        var showIdle = !engaged && cardSupported;
+        CalibrationIdlePanel.Visibility = showIdle ? Visibility.Visible : Visibility.Collapsed;
         CalibrationEngagedPanel.Visibility = engaged ? Visibility.Visible : Visibility.Collapsed;
 
         // Card-level warning bar: updated in every state so start refusals,
@@ -125,10 +132,10 @@ public sealed partial class HealthPage : Page
             ? InfoBarSeverity.Error
             : InfoBarSeverity.Warning;
         CalibrationWarningBar.Message = ViewModel.CalibrationWarningText ?? string.Empty;
-        CalibrationWarningBar.IsOpen = ViewModel.HasCalibrationWarning;
+        CalibrationWarningBar.IsOpen = hasWarning;
 
-        // An engaged cycle must not carry a half-ticked confirmation over.
-        if (engaged && CalibrationConfirmPanel.Visibility == Visibility.Visible)
+        // Clear any open confirmation when leaving the supported idle view.
+        if (!showIdle && CalibrationConfirmPanel.Visibility == Visibility.Visible)
         {
             CalibrationConfirmPanel.Visibility = Visibility.Collapsed;
             CalibrationUnderstandCheck.IsChecked = false;
@@ -182,7 +189,7 @@ public sealed partial class HealthPage : Page
             StopCalibrationButton.Content = ViewModel.CalibrationStopLabel;
             StopCalibrationButton.IsEnabled = !ViewModel.IsCalibrationPending;
         }
-        else
+        else if (showIdle)
         {
             CalibrationSavedLimit.Text = ViewModel.CalibrationSavedLimitNote;
             UpdateStartButton();
@@ -193,7 +200,10 @@ public sealed partial class HealthPage : Page
                 : Visibility.Visible;
         }
 
-        ReorderCalibrationCard(engaged);
+        if (visible)
+        {
+            ReorderCalibrationCard(engaged);
+        }
 
         // When transitioning from idle to engaged, move focus to Stop once it
         // becomes enabled. If a start request is still pending (Stop disabled),
