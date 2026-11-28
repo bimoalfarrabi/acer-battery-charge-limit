@@ -12,7 +12,7 @@
     </Page.Resources>
 
     <ScrollViewer>
-        <StackPanel Padding="24" Spacing="20">
+        <StackPanel x:Name="HealthRoot" Padding="24" Spacing="20">
 
             <TextBlock Text="Battery health" Style="{ThemeResource TitleTextBlockStyle}" />
 
@@ -77,137 +77,141 @@
                         </Grid>
                     </StackPanel>
                 </Border>
+            </StackPanel>
 
-                <!-- Battery calibration. Declared idle-first at the end of the
-                     panel; code-behind moves it to index 0 while the cycle is
-                     engaged and updates every element in place. -->
-                <Border x:Name="CalibrationCard"
-                        Style="{StaticResource CardBorderStyle}"
-                        Visibility="{x:Bind ViewModel.ShowCalibrationCard, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
-                    <StackPanel Spacing="10">
+            <!-- Battery calibration. Lives outside HealthContent so an engaged
+                 cycle keeps its Stop affordance reachable even when battery
+                 telemetry or a snapshot is degraded. Code-behind manages
+                 visibility and promotes it to index 1 while engaged. -->
+            <Border x:Name="CalibrationCard"
+                    Style="{StaticResource CardBorderStyle}"
+                    Visibility="Collapsed">
+                <StackPanel Spacing="10">
 
-                        <!-- Idle -->
-                        <StackPanel x:Name="CalibrationIdlePanel" Spacing="10">
-                            <TextBlock Text="Battery calibration" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-                            <TextBlock Style="{StaticResource BodySecondaryTextBlockStyle}"
+                    <!-- Idle -->
+                    <StackPanel x:Name="CalibrationIdlePanel" Spacing="10">
+                        <TextBlock Text="Battery calibration" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                        <TextBlock Style="{StaticResource BodySecondaryTextBlockStyle}"
+                                   TextWrapping="Wrap"
+                                   Text="The firmware runs one full cycle: charge to 100%, discharge to the low point, then recharge to 100%. It takes 12 or more hours with the charger connected the whole time, and it ends when you stop it, or automatically if the charger is unplugged." />
+                        <TextBlock x:Name="CalibrationSavedLimit"
+                                   Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                   TextWrapping="Wrap" />
+                        <Button x:Name="PrepareCalibrationButton"
+                                Content="Prepare calibration"
+                                HorizontalAlignment="Left"
+                                Click="PrepareCalibration_Click" />
+
+                        <StackPanel x:Name="CalibrationConfirmPanel" Spacing="8" Visibility="Collapsed">
+                            <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
                                        TextWrapping="Wrap"
-                                       Text="The firmware runs one full cycle: charge to 100%, discharge to the low point, then recharge to 100%. It takes 12 or more hours with the charger connected the whole time, and it only ends when you stop it yourself." />
-                            <TextBlock x:Name="CalibrationSavedLimit"
-                                       Style="{StaticResource CaptionSecondaryTextBlockStyle}"
-                                       TextWrapping="Wrap" />
-                            <Button x:Name="PrepareCalibrationButton"
-                                    Content="Prepare calibration"
-                                    HorizontalAlignment="Left"
-                                    Click="PrepareCalibration_Click" />
-
-                            <StackPanel x:Name="CalibrationConfirmPanel" Spacing="8" Visibility="Collapsed">
-                                <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
-                                           TextWrapping="Wrap"
-                                           Text="The charger stays connected the whole time; unplugging it stops calibration automatically." />
-                                <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
-                                           TextWrapping="Wrap"
-                                           Text="Sleep, shutdown or closing the lid interrupts the cycle." />
-                                <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
-                                           TextWrapping="Wrap"
-                                           Text="You can keep using the laptop, but the cycle takes longer." />
-                                <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
-                                           TextWrapping="Wrap"
-                                           Text="Stop calibration yourself after the recharge; the firmware does not announce when it is done." />
-                                <CheckBox x:Name="CalibrationUnderstandCheck"
-                                          Content="I understand calibration takes 12+ hours and must stay on AC power."
-                                          Checked="CalibrationUnderstandCheck_Changed"
-                                          Unchecked="CalibrationUnderstandCheck_Changed" />
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Button x:Name="StartCalibrationButton"
-                                            Content="Start calibration"
-                                            IsEnabled="False"
-                                            Click="StartCalibration_Click" />
-                                    <Button x:Name="CancelConfirmButton"
-                                            Content="Cancel"
-                                            Click="CancelConfirm_Click" />
-                                </StackPanel>
-                            </StackPanel>
-                        </StackPanel>
-
-                        <!-- Engaged -->
-                        <StackPanel x:Name="CalibrationEngagedPanel"
-                                    Spacing="10"
-                                    Visibility="Collapsed"
-                                    AutomationProperties.Name="Battery calibration progress and charge percentage">
-                            <TextBlock x:Name="CalibrationHeading" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-                            <TextBlock x:Name="CalibrationPercentBlock">
-                                <Run x:Name="CalibrationPercentRun" Typography.NumeralAlignment="Tabular" Text="" /><Run x:Name="CalibrationPercentSign" Text="%" />
-                            </TextBlock>
-                            <TextBlock x:Name="CalibrationStateText" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
-
-                            <!-- Stepper: the accent bottom border is declared
-                                 here; code-behind only sets opacity per step. -->
-                            <Grid ColumnSpacing="8">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Border x:Name="CalibrationStep1" Grid.Column="0"
-                                        Padding="10,8" CornerRadius="4"
-                                        BorderThickness="0,0,0,2"
-                                        BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
-                                        Opacity="0.35">
-                                    <StackPanel Spacing="2">
-                                        <TextBlock Text="1" Style="{ThemeResource CaptionStrongTextBlockStyle}" />
-                                        <TextBlock Text="Charge to 100%" Style="{StaticResource CaptionSecondaryTextBlockStyle}" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </Border>
-                                <Border x:Name="CalibrationStep2" Grid.Column="1"
-                                        Padding="10,8" CornerRadius="4"
-                                        BorderThickness="0,0,0,2"
-                                        BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
-                                        Opacity="0.35">
-                                    <StackPanel Spacing="2">
-                                        <TextBlock Text="2" Style="{ThemeResource CaptionStrongTextBlockStyle}" />
-                                        <TextBlock Text="Discharge" Style="{StaticResource CaptionSecondaryTextBlockStyle}" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </Border>
-                                <Border x:Name="CalibrationStep3" Grid.Column="2"
-                                        Padding="10,8" CornerRadius="4"
-                                        BorderThickness="0,0,0,2"
-                                        BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
-                                        Opacity="0.35">
-                                    <StackPanel Spacing="2">
-                                        <TextBlock Text="3" Style="{ThemeResource CaptionStrongTextBlockStyle}" />
-                                        <TextBlock Text="Recharge to 100%" Style="{StaticResource CaptionSecondaryTextBlockStyle}" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </Border>
-                            </Grid>
-
-                            <TextBlock x:Name="CalibrationPhaseText"
-                                       Style="{StaticResource CaptionSecondaryTextBlockStyle}"
-                                       TextWrapping="Wrap" />
-                            <TextBlock x:Name="CalibrationNoteText"
-                                       Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                       Text="The charger stays connected the whole time; unplugging it stops calibration automatically." />
+                            <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
                                        TextWrapping="Wrap"
-                                       Visibility="Collapsed" />
-                            <InfoBar x:Name="CalibrationWarningBar"
-                                     IsClosable="True"
-                                     AutomationProperties.LiveSetting="Polite"
-                                     Closed="CalibrationWarningBar_Closed" />
-                            <InfoBar x:Name="CalibrationFullBar"
-                                     Severity="Warning"
-                                     IsClosable="False"
-                                     IsOpen="False"
-                                     Message="100% reached after an observed discharge. Firmware calibration is still on. Stop calibration to restore the saved charge limit." />
-                            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                <ProgressRing x:Name="CalibrationProgress"
-                                              Width="16" Height="16"
-                                              IsIndeterminate="True"
-                                              AutomationProperties.Name="Updating calibration state"
-                                              Visibility="Collapsed" />
-                                <Button x:Name="StopCalibrationButton" Click="StopCalibration_Click" />
+                                       Text="Sleep, shutdown or closing the lid interrupts the cycle." />
+                            <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                       TextWrapping="Wrap"
+                                       Text="It takes 12 or more hours." />
+                            <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                       TextWrapping="Wrap"
+                                       Text="Stop calibration yourself after the recharge; the firmware does not announce when it is done." />
+                            <CheckBox x:Name="CalibrationUnderstandCheck"
+                                      Content="I understand calibration takes 12+ hours and must stay on AC power."
+                                      Checked="CalibrationUnderstandCheck_Changed"
+                                      Unchecked="CalibrationUnderstandCheck_Changed" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="StartCalibrationButton"
+                                        Content="Start calibration"
+                                        IsEnabled="False"
+                                        Click="StartCalibration_Click" />
+                                <Button x:Name="CancelConfirmButton"
+                                        Content="Cancel"
+                                        Click="CancelConfirm_Click" />
                             </StackPanel>
                         </StackPanel>
                     </StackPanel>
-                </Border>
-            </StackPanel>
+
+                    <!-- Engaged -->
+                    <StackPanel x:Name="CalibrationEngagedPanel"
+                                Spacing="10"
+                                Visibility="Collapsed"
+                                AutomationProperties.Name="Battery calibration progress and charge percentage">
+                        <TextBlock x:Name="CalibrationHeading" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                        <TextBlock x:Name="CalibrationPercentBlock"
+                                   Style="{ThemeResource SubtitleTextBlockStyle}">
+                            <Run x:Name="CalibrationPercentRun" Typography.NumeralAlignment="Tabular" Text="" /><Run x:Name="CalibrationPercentSign" Text="%" />
+                        </TextBlock>
+                        <TextBlock x:Name="CalibrationStateText" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+
+                        <!-- Stepper: all three steps start with a neutral bottom
+                             border at full ink opacity; code-behind assigns the
+                             accent brush only to the active step (1..3). -->
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="CalibrationStep1" Grid.Column="0"
+                                    Padding="10,8" CornerRadius="4"
+                                    BorderThickness="0,0,0,2"
+                                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="1" Style="{ThemeResource CaptionStrongTextBlockStyle}" />
+                                    <TextBlock Text="Charge to 100%" Style="{StaticResource CaptionSecondaryTextBlockStyle}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+                            <Border x:Name="CalibrationStep2" Grid.Column="1"
+                                    Padding="10,8" CornerRadius="4"
+                                    BorderThickness="0,0,0,2"
+                                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="2" Style="{ThemeResource CaptionStrongTextBlockStyle}" />
+                                    <TextBlock Text="Discharge" Style="{StaticResource CaptionSecondaryTextBlockStyle}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+                            <Border x:Name="CalibrationStep3" Grid.Column="2"
+                                    Padding="10,8" CornerRadius="4"
+                                    BorderThickness="0,0,0,2"
+                                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="3" Style="{ThemeResource CaptionStrongTextBlockStyle}" />
+                                    <TextBlock Text="Recharge to 100%" Style="{StaticResource CaptionSecondaryTextBlockStyle}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <TextBlock x:Name="CalibrationPhaseText"
+                                   Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                   TextWrapping="Wrap" />
+                        <TextBlock x:Name="CalibrationNoteText"
+                                   Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                   TextWrapping="Wrap"
+                                   Visibility="Collapsed" />
+                        <InfoBar x:Name="CalibrationFullBar"
+                                 Severity="Warning"
+                                 IsClosable="False"
+                                 IsOpen="False"
+                                 Message="100% reached after an observed discharge. Firmware calibration is still on. Stop calibration to restore the saved charge limit." />
+                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                            <ProgressRing x:Name="CalibrationProgress"
+                                          Width="16" Height="16"
+                                          IsIndeterminate="True"
+                                          AutomationProperties.Name="Updating calibration state"
+                                          Visibility="Collapsed" />
+                            <Button x:Name="StopCalibrationButton" Click="StopCalibration_Click" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <!-- Card-level warning: stays visible across both idle and
+                         engaged states so start refusals, AC-stop reasons and
+                         unrestored-limit errors survive returning to idle. -->
+                    <InfoBar x:Name="CalibrationWarningBar"
+                             IsClosable="True"
+                             AutomationProperties.LiveSetting="Polite"
+                             Closed="CalibrationWarningBar_Closed" />
+                </StackPanel>
+            </Border>
 
             <InfoBar x:Name="RefreshInfoBar"
                      Severity="Error"

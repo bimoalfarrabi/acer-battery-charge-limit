@@ -1,22 +1,32 @@
 using BattCtl.App.ViewModels;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 
 namespace BattCtl.App.Views;
 
 public sealed partial class HealthPage : Page
 {
+    private bool _wasEngaged;
+    private bool _pendingFocusStop;
+
     public HealthPage()
     {
         InitializeComponent();
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
+        ActualThemeChanged += OnActualThemeChanged;
     }
 
     public MainViewModel ViewModel => App.ViewModel;
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        // Seed from the current engaged state on load so opening Health while a
+        // cycle is already running does not look like a fresh idle -> engaged
+        // transition and steal keyboard focus.
+        _wasEngaged = ViewModel.CalibrationEngaged;
         ViewModel.ValuesUpdated += UpdateValues;
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
         UpdateValues();
@@ -27,6 +37,14 @@ public sealed partial class HealthPage : Page
     {
         ViewModel.ValuesUpdated -= UpdateValues;
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+    }
+
+    private void OnActualThemeChanged(FrameworkElement sender, object args)
+    {
+        if (ViewModel.CalibrationEngaged)
+        {
+            ApplyStepperBrushes(ViewModel.CalibrationPhaseStep);
+        }
     }
 
     private void UpdateValues()
@@ -55,16 +73,17 @@ public sealed partial class HealthPage : Page
             SyncInfoBar();
         }
 
-        // Calibration surfaces are updated imperatively: every calibration
-        // property change re-runs the card update, which sets text and
-        // visibility in place and never rebuilds controls.
+        // ValuesUpdated already runs on every telemetry/snapshot tick; filter
+        // PropertyChanged down to the discrete state/message/visibility flips.
         if (string.IsNullOrEmpty(name)
-            || name == nameof(MainViewModel.HasPercent)
-            || name == nameof(MainViewModel.ShowCalibrationCard)
-            || name == nameof(MainViewModel.CanStartCalibration)
-            || name.StartsWith("IsCalibration", StringComparison.Ordinal)
-            || name.StartsWith("HasCalibration", StringComparison.Ordinal)
-            || name.StartsWith("Calibration", StringComparison.Ordinal))
+            || name is nameof(MainViewModel.CalibrationEngaged)
+                or nameof(MainViewModel.ShowCalibrationCard)
+                or nameof(MainViewModel.ShowContent)
+                or nameof(MainViewModel.CanStartCalibration)
+                or nameof(MainViewModel.IsCalibrationPending)
+                or nameof(MainViewModel.HasCalibrationWarning)
+                or nameof(MainViewModel.CalibrationWarningText)
+                or nameof(MainViewModel.CalibrationWarningIsError))
         {
             UpdateCalibrationCard();
         }
@@ -84,14 +103,29 @@ public sealed partial class HealthPage : Page
     // ---- Calibration card --------------------------------------------------
 
     // Runs on every values update and on calibration property changes. All
-    // elements are declared in XAML; this only sets text, visibility, opacity
+    // elements are declared in XAML; this only sets text, visibility, brushes
     // and button state.
     private void UpdateCalibrationCard()
     {
         var engaged = ViewModel.CalibrationEngaged;
+        var transitionedToEngaged = engaged && !_wasEngaged;
+        _wasEngaged = engaged;
+
+        // Keep the card visible whenever engaged so the Stop affordance stays
+        // reachable even if telemetry or a snapshot is degraded.
+        var visible = engaged || (ViewModel.ShowCalibrationCard && ViewModel.ShowContent);
+        CalibrationCard.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
 
         CalibrationIdlePanel.Visibility = engaged ? Visibility.Collapsed : Visibility.Visible;
         CalibrationEngagedPanel.Visibility = engaged ? Visibility.Visible : Visibility.Collapsed;
+
+        // Card-level warning bar: updated in every state so start refusals,
+        // AC-stop reasons, and unrestored-limit errors remain visible when idle.
+        CalibrationWarningBar.Severity = ViewModel.CalibrationWarningIsError
+            ? InfoBarSeverity.Error
+            : InfoBarSeverity.Warning;
+        CalibrationWarningBar.Message = ViewModel.CalibrationWarningText ?? string.Empty;
+        CalibrationWarningBar.IsOpen = ViewModel.HasCalibrationWarning;
 
         // An engaged cycle must not carry a half-ticked confirmation over.
         if (engaged && CalibrationConfirmPanel.Visibility == Visibility.Visible)
@@ -117,28 +151,28 @@ public sealed partial class HealthPage : Page
             CalibrationPercentBlock.Visibility = ViewModel.HasPercent ? Visibility.Visible : Visibility.Collapsed;
             CalibrationStateText.Text = ViewModel.CalibrationStateText;
 
-            // Phase 4 means 100% was reached after an observed discharge:
-            // every observed phase is shown at full strength. 0 means nothing
-            // is inferred yet; all steps stay dimmed.
             var step = ViewModel.CalibrationPhaseStep;
-            SetStepActive(CalibrationStep1, step == 1 || step == 4);
-            SetStepActive(CalibrationStep2, step == 2 || step == 4);
-            SetStepActive(CalibrationStep3, step == 3 || step == 4);
+            ApplyStepperBrushes(step);
 
-            CalibrationPhaseText.Text =
+            var phaseCopy =
                 $"Phases are inferred from battery readings. Current phase: {ViewModel.CalibrationPhaseLabel}.";
+            CalibrationPhaseText.Text = phaseCopy;
+
+            var percentA11y = ViewModel.HasPercent
+                ? $"Battery charge {ViewModel.CalibrationPercentText} percent, {ViewModel.CalibrationStateText}"
+                : $"Battery charge unknown, {ViewModel.CalibrationStateText}";
+            AutomationProperties.SetName(CalibrationPercentBlock, percentA11y);
+
+            var stepA11y = step is >= 1 and <= 3
+                ? $"Step {step} of 3: {ViewModel.CalibrationPhaseLabel}. Phases are inferred from battery readings."
+                : phaseCopy;
+            AutomationProperties.SetName(CalibrationPhaseText, stepA11y);
 
             var note = ViewModel.CalibrationNote;
             CalibrationNoteText.Text = note ?? string.Empty;
             CalibrationNoteText.Visibility = string.IsNullOrEmpty(note)
                 ? Visibility.Collapsed
                 : Visibility.Visible;
-
-            CalibrationWarningBar.Severity = ViewModel.CalibrationWarningIsError
-                ? InfoBarSeverity.Error
-                : InfoBarSeverity.Warning;
-            CalibrationWarningBar.Message = ViewModel.CalibrationWarningText ?? string.Empty;
-            CalibrationWarningBar.IsOpen = ViewModel.HasCalibrationWarning;
 
             CalibrationFullBar.IsOpen = ViewModel.CalibrationFullAfterDischarge;
 
@@ -160,31 +194,111 @@ public sealed partial class HealthPage : Page
         }
 
         ReorderCalibrationCard(engaged);
+
+        // When transitioning from idle to engaged, move focus to Stop once it
+        // becomes enabled. If a start request is still pending (Stop disabled),
+        // defer the focus until the pending state clears.
+        if (transitionedToEngaged)
+        {
+            _pendingFocusStop = true;
+        }
+
+        if (_pendingFocusStop && engaged && StopCalibrationButton.IsEnabled)
+        {
+            _pendingFocusStop = false;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (ViewModel.CalibrationEngaged && StopCalibrationButton.IsEnabled)
+                {
+                    StopCalibrationButton.Focus(FocusState.Programmatic);
+                }
+            });
+        }
+        else if (!engaged)
+        {
+            _pendingFocusStop = false;
+        }
     }
 
-    private static void SetStepActive(Border step, bool active)
+    // Only step 1, 2 or 3 receives the accent bottom border. Phase 0 (none) and
+    // phase 4 (100% after discharge, carried by CalibrationFullBar) leave all
+    // three steps neutral.
+    private void ApplyStepperBrushes(int step)
     {
-        step.Opacity = active ? 1.0 : 0.35;
+        var accent = ResolveBrush("AccentFillColorDefaultBrush");
+        var neutral = ResolveBrush("DividerStrokeColorDefaultBrush");
+
+        SetStepActive(CalibrationStep1, step == 1, accent, neutral);
+        SetStepActive(CalibrationStep2, step == 2, accent, neutral);
+        SetStepActive(CalibrationStep3, step == 3, accent, neutral);
     }
 
-    // Engaged promotes the card directly under the page title; idle keeps it
-    // after the readings. Only touches the tree when the index differs.
+    private static void SetStepActive(Border step, bool active, Brush? accent, Brush? neutral)
+    {
+        var brush = active ? accent : neutral;
+        if (brush is not null)
+        {
+            step.BorderBrush = brush;
+        }
+    }
+
+    private static Brush? ResolveBrush(string key)
+    {
+        return Application.Current.Resources.TryGetValue(key, out var value) && value is Brush brush
+            ? brush
+            : null;
+    }
+
+    // Reorders within HealthRoot: title is index 0; engaged sits at index 1
+    // (directly under the title); idle sits immediately before RefreshInfoBar
+    // (or at the end if RefreshInfoBar is absent).
     private void ReorderCalibrationCard(bool engaged)
     {
-        if (CalibrationCard.Parent is not Panel container)
+        if (CalibrationCard.Parent is not Panel container || container.Children.Count == 0)
         {
             return;
         }
 
         var currentIndex = container.Children.IndexOf(CalibrationCard);
-        var targetIndex = engaged ? 0 : container.Children.Count - 1;
-        if (currentIndex < 0 || currentIndex == targetIndex)
+        if (currentIndex < 0)
         {
             return;
         }
 
-        container.Children.Remove(CalibrationCard);
-        container.Children.Insert(targetIndex, CalibrationCard);
+        int desiredExistingIndex;
+        if (engaged)
+        {
+            desiredExistingIndex = Math.Min(1, container.Children.Count - 1);
+        }
+        else
+        {
+            var refreshIndex = container.Children.IndexOf(RefreshInfoBar);
+            desiredExistingIndex = refreshIndex < 0
+                ? container.Children.Count - 1
+                : currentIndex < refreshIndex
+                    ? refreshIndex - 1
+                    : refreshIndex + 1;
+        }
+
+        if (currentIndex == desiredExistingIndex)
+        {
+            return;
+        }
+
+        container.Children.RemoveAt(currentIndex);
+
+        int insertIndex;
+        if (engaged)
+        {
+            insertIndex = Math.Min(1, container.Children.Count);
+        }
+        else
+        {
+            var refreshIndex = container.Children.IndexOf(RefreshInfoBar);
+            insertIndex = refreshIndex >= 0 ? refreshIndex : container.Children.Count;
+        }
+
+        container.Children.Insert(insertIndex, CalibrationCard);
     }
 
     private void UpdateStartButton()

@@ -89,7 +89,9 @@ public sealed partial class DashboardPage : Page
             or nameof(MainViewModel.HasGpuMessage) or nameof(MainViewModel.GpuMessageIsError)
             or nameof(MainViewModel.GpuPresent) or nameof(MainViewModel.IsGpuPending)
             or nameof(MainViewModel.ShowGpuRetry)
-            or nameof(MainViewModel.CalibrationEngaged) or nameof(MainViewModel.IsCalibrationPending)))
+            or nameof(MainViewModel.CalibrationEngaged)
+            or nameof(MainViewModel.IsCalibrationActive)
+            or nameof(MainViewModel.IsCalibrationPending)))
         {
             return;
         }
@@ -98,14 +100,18 @@ public sealed partial class DashboardPage : Page
         SyncCalibrationNotice();
     }
 
-    // The notice wording follows the engaged state: running claims the limit
-    // is paused for a live cycle, pending/unverified says the start is in
-    // progress. Visibility itself is bound to CalibrationEngaged in XAML.
+    // The notice wording follows the engaged sub-state, and LimitState is
+    // collapsed while engaged so the paused explanation is not duplicated.
     private void SyncCalibrationNotice()
     {
+        var engaged = ViewModel.CalibrationEngaged;
+        LimitState.Visibility = engaged ? Visibility.Collapsed : Visibility.Visible;
+
         CalibrationNoticeText.Text = ViewModel.IsCalibrationActive
             ? "Paused while battery calibration is running"
-            : "Paused while battery calibration starts";
+            : ViewModel.IsCalibrationPending
+                ? "Paused while battery calibration starts"
+                : "Paused while the calibration state is verified";
     }
 
     // A line that can legitimately be empty (AC with no flow, or an unconfirmed
