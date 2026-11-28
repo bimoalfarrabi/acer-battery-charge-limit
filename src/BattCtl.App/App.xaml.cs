@@ -174,15 +174,26 @@ public partial class App : Application
             }
 
             ShowMainWindow();
+            // Engaged but not active and not pending means the state could not
+            // be verified yet (unverified start or unknown snapshot), not that
+            // a start is in flight; the wording must not claim one is.
+            var title = ViewModel.IsCalibrationActive
+                ? "Battery calibration is running"
+                : ViewModel.IsCalibrationPending
+                    ? "Battery calibration is starting"
+                    : "Battery calibration state is being verified";
+            var content = ViewModel.IsCalibrationActive
+                ? "Calibration is still running. Quitting with it on leaves the cycle to the firmware; the app will no longer keep the machine awake."
+                : ViewModel.IsCalibrationPending
+                    ? "A calibration start is in flight and may still turn the cycle on. Quitting now leaves its outcome to the firmware; the app will no longer keep the machine awake."
+                    : "The calibration state could not be verified yet and may still be on. Quitting now leaves its outcome to the firmware; the app will no longer keep the machine awake.";
             var dialog = new ContentDialog
             {
                 XamlRoot = xamlRoot,
-                Title = ViewModel.IsCalibrationActive ? "Battery calibration is running" : "Battery calibration is starting",
+                Title = title,
                 // A pending or unverified start may still turn the cycle on; a
                 // confirmed active one is definitely running.
-                Content = ViewModel.IsCalibrationActive
-                    ? "Calibration is still running. Quitting with it on leaves the cycle to the firmware; the app will no longer keep the machine awake."
-                    : "A calibration start is in flight and may still turn the cycle on. Quitting now leaves its outcome to the firmware; the app will no longer keep the machine awake.",
+                Content = content,
                 PrimaryButtonText = "Stop calibration and quit",
                 SecondaryButtonText = "Leave calibration on and quit",
                 CloseButtonText = "Keep BattCtl running",

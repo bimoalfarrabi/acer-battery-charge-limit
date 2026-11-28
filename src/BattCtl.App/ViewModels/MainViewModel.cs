@@ -78,8 +78,18 @@ public sealed class MainViewModel : ObservableObject
     // against concurrent confirmations, with a bounded retry cooldown so an
     // unverifiable read does not hammer the worker every telemetry tick.
     private bool _acConfirmInFlight;
-    private DateTimeOffset _lastAcVerifyAttempt;
-    private static readonly TimeSpan AcVerifyCooldown = TimeSpan.FromSeconds(30);
+
+    // Monotonic milliseconds (Environment.TickCount64); DateTimeOffset.Now is
+    // discontinuous across a system clock change or resume.
+    private long _lastAcVerifyAttempt;
+    private const long AcVerifyCooldownMs = 30_000;
+
+    private const string AcVerifyWarning = "Could not verify AC power. Calibration is still on.";
+
+    // Whether the AC-verify note is currently the warning on the card. Tracked
+    // so it is cleared only when it was the one shown, and so it never
+    // overwrites a different calibration warning.
+    private bool _acVerifyWarningActive;
 
     public MainViewModel(BattCtlClient client, SnapshotCache cache, DispatcherQueue dispatcher)
     {
@@ -784,6 +794,20 @@ public sealed class MainViewModel : ObservableObject
         RaisePropertyChanged(nameof(HasCalibrationRestoreWarning));
     }
 
+    // A confirmed-good limit state invalidates any restore warning still on
+    // the card; called on a new calibration start and after a successful
+    // limit change or re-apply, so a later quit cannot reuse a stale warning.
+    private void ClearRestoreWarning()
+    {
+        if (!_calibrationRestoreWarning)
+        {
+            return;
+        }
+
+        _calibrationRestoreWarning = false;
+        RaisePropertyChanged(nameof(HasCalibrationRestoreWarning));
+    }
+
     public bool CalibrationWarningIsError
     {
         get => _calibrationWarningIsError;
@@ -840,7 +864,12 @@ public sealed class MainViewModel : ObservableObject
         {
             if (reading.PowerOnline == false)
             {
-                _powerRequest.Release();
+                // A WinRT "off" reading alone must never release the wake
+                // request: the WinRT layer reports NotPresent (read as "off")
+                // while the firmware's discharge phase runs on AC. Count it
+                // toward the AC streak; the release belongs to the worker
+                // snapshot (VerifyAcLossAsync), an unknown AC state, or the
+                // cycle ending, quitting, or disposing.
                 _acOffStreak++;
             }
             else if (reading.PowerOnline == true)
@@ -851,16 +880,21 @@ public sealed class MainViewModel : ObservableObject
                 {
                     _powerRequest.Acquire();
                 }
+
+                ClearAcVerifyWarning();
             }
             else
             {
-                // Unknown AC state: release, never write, never count.
+                // Unknown AC state: release — the machine may sleep, but we
+                // must not claim a keep-awake we cannot justify — and warn
+                // without clobbering a different calibration warning.
                 _powerRequest.Release();
+                ShowAcVerifyWarning();
             }
 
             if (CalibrationEngaged && reading.PowerOnline == false &&
                 _acOffStreak >= 2 && !_acStopFired && !_acConfirmInFlight &&
-                DateTimeOffset.Now - _lastAcVerifyAttempt >= AcVerifyCooldown)
+                Environment.TickCount64 - _lastAcVerifyAttempt >= AcVerifyCooldownMs)
             {
                 // Two WinRT readings said "off", but the WinRT layer can report
                 // a false quirk during the firmware's AC discharge, so the
@@ -869,7 +903,7 @@ public sealed class MainViewModel : ObservableObject
                 // (inside StopCoreAsync); a failed verification keeps it armed
                 // and retries after the cooldown instead of every tick.
                 _acConfirmInFlight = true;
-                _lastAcVerifyAttempt = DateTimeOffset.Now;
+                _lastAcVerifyAttempt = Environment.TickCount64;
                 try
                 {
                     await VerifyAcLossAsync();
@@ -903,8 +937,7 @@ public sealed class MainViewModel : ObservableObject
         {
             // No write and no stop: the state is unverified. Say so and let the
             // cooldown gate the next attempt.
-            CalibrationWarningIsError = false;
-            CalibrationWarningText = "Could not verify AC power. Calibration is still on.";
+            ShowAcVerifyWarning();
             return;
         }
 
@@ -920,16 +953,41 @@ public sealed class MainViewModel : ObservableObject
                 _powerRequest.Acquire();
             }
 
-            if (CalibrationWarningText == "Could not verify AC power. Calibration is still on.")
-            {
-                CalibrationWarningText = null;
-            }
+            ClearAcVerifyWarning();
 
             return;
         }
 
         // Worker confirms explicitly false: a real AC loss, safe to stop.
+        _acVerifyWarningActive = false;
         await StopCalibrationAsync("The power adapter was disconnected.", fromAc: true);
+    }
+
+    private void ShowAcVerifyWarning()
+    {
+        if (CalibrationWarningText is { } current && current != AcVerifyWarning)
+        {
+            // A different calibration warning is showing; leave it alone.
+            return;
+        }
+
+        _acVerifyWarningActive = true;
+        CalibrationWarningIsError = false;
+        CalibrationWarningText = AcVerifyWarning;
+    }
+
+    private void ClearAcVerifyWarning()
+    {
+        if (!_acVerifyWarningActive)
+        {
+            return;
+        }
+
+        _acVerifyWarningActive = false;
+        if (CalibrationWarningText == AcVerifyWarning)
+        {
+            CalibrationWarningText = null;
+        }
     }
 
     private async void OnResumed(object? sender, EventArgs eventArgs)
@@ -993,6 +1051,10 @@ public sealed class MainViewModel : ObservableObject
         _calibrationPendingIsStop = false;
         _startSaidAlreadyOn = false;
         CalibrationWarningText = null;
+        _acVerifyWarningActive = false;
+        // A new start must not inherit a restore warning from a cycle that has
+        // already ended; a stale one would resurface at quit for no reason.
+        ClearRestoreWarning();
         RaiseCalibrationProperties();
         // Sampling and tray flags must turn on for a pending start now, not
         // only when the round trip settles.
@@ -1050,23 +1112,65 @@ public sealed class MainViewModel : ObservableObject
                 // be read. Read once before releasing so the reconcile — not
                 // the error alone — decides whether the cycle is running.
                 var retrySnapshot = await ReadSnapshotQuietly();
+                var retryOn = retrySnapshot?.Calibration?.On;
+
+                if (retryOn == true)
+                {
+                    // Calibration is confirmed running. Whether the write
+                    // landed or the cycle was started externally, ApplySnapshot
+                    // below begins the session honestly (as external, since a
+                    // retry error never let the message be parsed); the
+                    // request stays held either way.
+                    if (retrySnapshot is not null)
+                    {
+                        ApplySnapshot(retrySnapshot, persist: true);
+                    }
+
+                    CalibrationWarningText = null;
+                    return;
+                }
+
+                if (retryOn is null)
+                {
+                    // Unknown (unreadable snapshot or degraded calibration
+                    // object): mark unverified BEFORE applying so the reconcile
+                    // cannot end the session, then keep request/session/timer.
+                    _unverifiedFromStop = false;
+                    _calibrationStartUnverified = true;
+                    if (retrySnapshot is not null)
+                    {
+                        ApplySnapshot(retrySnapshot, persist: true);
+                    }
+
+                    _calibrationSession.Begin(startedLocally: true);
+                    StartCalibrationTimer();
+                    CalibrationWarningIsError = false;
+                    CalibrationWarningText =
+                        "Calibration start was sent, but its state could not be verified yet.";
+                    return;
+                }
+
+                // Explicit On == false: nothing is running, safe to release.
                 if (retrySnapshot is not null)
                 {
                     ApplySnapshot(retrySnapshot, persist: true);
                 }
 
-                if (!MaybeCalibrationOn)
-                {
-                    _powerRequest.Release();
-                }
-
+                _powerRequest.Release();
+                _calibrationStartUnverified = false;
                 CalibrationWarningIsError = true;
                 CalibrationWarningText = $"Calibration could not be started: {exception.Message}";
                 return;
             }
-            catch (BattCtlException exception)
+            catch (BattCtlException exception) when (
+                exception.Error is BattCtlError.GpuRefused
+                    || exception.Error == BattCtlError.BadRequest)
             {
-                // Refusals that happen before the write: nothing was sent.
+                // Definitive refusals the worker answered before any write
+                // could land (the malformed-BadRequest retry case is caught
+                // above): nothing was sent, so an immediate release is safe.
+                // Timeout and ProviderFailure fall through to the bare catch
+                // below, where the snapshot decides.
                 _powerRequest.Release();
                 CalibrationWarningIsError = true;
                 CalibrationWarningText = $"Calibration could not be started: {exception.Message}";
@@ -1110,7 +1214,7 @@ public sealed class MainViewModel : ObservableObject
                     ApplySnapshot(snapshot, persist: true);
                 }
 
-                _calibrationSession.Begin(startedLocally: true);
+                _calibrationSession.Begin(startedLocally: !_startSaidAlreadyOn);
                 StartCalibrationTimer();
                 CalibrationWarningIsError = false;
                 CalibrationWarningText =
@@ -1427,6 +1531,7 @@ public sealed class MainViewModel : ObservableObject
             if (snapshot.LimitOn == target)
             {
                 LimitMessage = null;
+                ClearRestoreWarning();
             }
             else
             {
@@ -1493,6 +1598,11 @@ public sealed class MainViewModel : ObservableObject
             ApplySnapshot(snapshot, persist: true);
 
             ReapplySucceeded = snapshot.LimitOn == desired;
+            if (ReapplySucceeded)
+            {
+                ClearRestoreWarning();
+            }
+
             ReapplyMessage = ReapplySucceeded
                 ? $"Saved limit re-applied: {(desired ? "on" : "off")}."
                 : "The command was sent, but the worker did not confirm the saved state.";

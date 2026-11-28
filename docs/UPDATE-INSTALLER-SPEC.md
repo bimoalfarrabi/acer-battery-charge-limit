@@ -298,9 +298,11 @@ Where it runs and what it does:
   calibration and retries.
 - **Source install** (`battctl-install.ps1`): the same check runs before
   provisioning the worker, refusing with exit `10`.
-- **In-app update**: the updater checks the view model's cached engaged state
+- **In-app update**: the update check and download always run; only the
+  install step is guarded. Before launching the installer, the updater checks
+  the view model's cached engaged state
   (`ViewModel.CalibrationEngaged`, via `CalibrationActiveProvider`) and refuses
-  to download or launch the installer while it is engaged. It does not ask the
+  to launch the installer while it is engaged. It does not ask the
   worker for a fresh snapshot. This is a
   hard refusal: no "update anyway" path.
 - **Uninstall fallback scripts** (`uninstall.ps1`): same refusal before

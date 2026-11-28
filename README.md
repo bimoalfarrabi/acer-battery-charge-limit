@@ -232,7 +232,7 @@ Exit codes:
 | `3`  | timed out waiting for the task (WMI provider stuck -- `schtasks /end /tn BattCtl`), or another battctl request held the mailbox |
 | `4`  | bad argument, or the tool is not installed |
 | `5`  | GPU command refused by a safety guard |
-| `6`  | calibration command refused (not active, not supported, or a precondition failed) |
+| `6`  | calibration command refused (not supported, or a precondition failed; a refusal while a cycle is confirmed active) |
 | `10` | installer/update/uninstall blocked: a calibration cycle is confirmed active (guard and install scripts; not an Inno Setup exit code) |
 
 ## Dedicated GPU
@@ -367,7 +367,8 @@ Rules and safety behavior:
 - **Sleep, shutdown, or closing the lid interrupts the cycle.** The app holds
   a `SystemRequired` power request while calibration is active on AC, but a
   manual sleep, shutdown, or lid close interrupts the firmware's work; the
-  cycle does not pause and resume — restart it from the app afterwards.
+  cycle may be cut short or left in an unknown state — check the calibration
+  card after resume and restart it if it did not finish.
 - **Stop it manually after the recharge.** When the battery is back at 100%,
   stop the calibration from the app (or `battctl calibration:off`). The
   firmware does not reliably stop on its own.
