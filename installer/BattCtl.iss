@@ -100,7 +100,7 @@ end;
 const
   CalibrationBlockedMsg =
     'A battery calibration cycle is running. Stop calibration in Acer Battery, ' +
-    'or run "battctl calibration:off" from an elevated prompt, then try again.';
+    'or run "battctl calibration:off" from a command prompt, then try again.';
 
 // Runs the read-only calibration guard and reports its exit code. False when
 // the guard could not run at all: an unrunnable check is unknown state, which

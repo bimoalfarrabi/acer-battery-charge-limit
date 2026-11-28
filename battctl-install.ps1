@@ -46,7 +46,7 @@ if (-not $isAdmin -and -not $Quiet) {
     # would be lost; the parent repeats it here. -Quiet (Inno) stays silent:
     # Setup shows its own message.
     if ($p.ExitCode -eq 10) {
-        Say 'A battery calibration cycle is running. Stop calibration in Acer Battery, or run "battctl calibration:off" from an elevated prompt, then try again.'
+        Say 'A battery calibration cycle is running. Stop calibration in Acer Battery, or run "battctl calibration:off" from a command prompt, then try again.'
     }
     exit $p.ExitCode
 }

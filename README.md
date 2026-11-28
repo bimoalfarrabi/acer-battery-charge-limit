@@ -212,8 +212,9 @@ battctl calibration:off    # stop a running calibration and restore the limit
 `battctl gpu:off` refuses with exit `5` when the NVIDIA GPU is driving a display or
 no other adapter is active, so the screen can never go dark from the CLI.
 `battctl calibration:on` exists only inside the worker; the CLI deliberately does
-not expose it — start a calibration from the app. `battctl calibration:off`
-refuses with exit `6` when calibration is not active. `calibration:status`
+not expose it — start a calibration from the app. `battctl calibration:off` is
+idempotent and exits `0` when calibration is not already active; it still
+restores a valid saved limit. Only a guard refusal exits `6`. `calibration:status`
 works whether calibration is running or not.
 
 `battctl on` and `battctl off` remember your choice in
@@ -232,7 +233,7 @@ Exit codes:
 | `4`  | bad argument, or the tool is not installed |
 | `5`  | GPU command refused by a safety guard |
 | `6`  | calibration command refused (not active, not supported, or a precondition failed) |
-| `10` | installer/update/uninstall blocked: a calibration cycle is confirmed active |
+| `10` | installer/update/uninstall blocked: a calibration cycle is confirmed active (guard and install scripts; not an Inno Setup exit code) |
 
 ## Dedicated GPU
 
@@ -363,9 +364,10 @@ Rules and safety behavior:
 
 - **Keep AC connected for the whole cycle.** The discharge runs with the
   charger plugged in; do not unplug, hibernate, or shut down near 0%.
-- **Sleep interrupts the cycle.** The app holds a `SystemRequired` power
-  request while calibration is active on AC, but a manual sleep or shutdown
-  still pauses the firmware's work; it resumes when you return.
+- **Sleep, shutdown, or closing the lid interrupts the cycle.** The app holds
+  a `SystemRequired` power request while calibration is active on AC, but a
+  manual sleep, shutdown, or lid close interrupts the firmware's work; the
+  cycle does not pause and resume — restart it from the app afterwards.
 - **Stop it manually after the recharge.** When the battery is back at 100%,
   stop the calibration from the app (or `battctl calibration:off`). The
   firmware does not reliably stop on its own.

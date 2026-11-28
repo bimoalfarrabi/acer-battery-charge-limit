@@ -68,7 +68,7 @@
                                               Toggled="LimitSwitch_Toggled" />
                             </StackPanel>
                         </Grid>
-                        
+
                         <!-- Calibration notice: shown for every engaged state
                              (running, starting, being verified). -->
                         <StackPanel x:Name="CalibrationNotice"

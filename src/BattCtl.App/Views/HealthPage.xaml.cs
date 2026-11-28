@@ -134,6 +134,12 @@ public sealed partial class HealthPage : Page
         CalibrationWarningBar.Message = ViewModel.CalibrationWarningText ?? string.Empty;
         CalibrationWarningBar.IsOpen = hasWarning;
 
+        // Warning-only card: with both panels collapsed the InfoBar is the
+        // only content and would render without a title.
+        CalibrationWarningBar.Title = !engaged && !cardSupported
+            ? "Battery calibration"
+            : string.Empty;
+
         // Clear any open confirmation when leaving the supported idle view.
         if (!showIdle && CalibrationConfirmPanel.Visibility == Visibility.Visible)
         {

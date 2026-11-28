@@ -215,9 +215,11 @@ public partial class App : Application
                         return;
                     }
 
-                    if (stopped && ViewModel.Snapshot is { } snapshot &&
-                        snapshot.Desired != snapshot.LimitOn)
+                    if (stopped && ViewModel.HasCalibrationRestoreWarning)
                     {
+                        // HasCalibrationRestoreWarning is only true for a real
+                        // observed problem (mismatched or unverifiable limit);
+                        // unknown values never trigger this dialog.
                         var followUp = new ContentDialog
                         {
                             XamlRoot = xamlRoot,

@@ -31,7 +31,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     # The elevated child's console closes immediately, so its blocking message
     # would be lost; the parent repeats it here.
     if ($p.ExitCode -eq 10) {
-        Write-Host 'A battery calibration cycle is running. Stop calibration in Acer Battery, or run "battctl calibration:off" from an elevated prompt, then try again.'
+        Write-Host 'A battery calibration cycle is running. Stop calibration in Acer Battery, or run "battctl calibration:off" from a command prompt, then try again.'
     }
     exit $p.ExitCode
 }

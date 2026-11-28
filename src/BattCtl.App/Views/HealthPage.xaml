@@ -93,7 +93,7 @@
                         <TextBlock Text="Battery calibration" Style="{ThemeResource BodyStrongTextBlockStyle}" />
                         <TextBlock Style="{StaticResource BodySecondaryTextBlockStyle}"
                                    TextWrapping="Wrap"
-                                   Text="The firmware runs one full cycle: charge to 100%, discharge to the low point, then recharge to 100%. It takes 12 or more hours with the charger connected the whole time, and it ends when you stop it, or automatically if the charger is unplugged." />
+                                   Text="The firmware runs one full cycle: charge to 100%, discharge to the low point, then recharge to 100%. It takes 12 or more hours with the charger connected the whole time, and it ends when you stop it — or automatically if the charger is unplugged while the app is running." />
                         <TextBlock x:Name="CalibrationSavedLimit"
                                    Style="{StaticResource CaptionSecondaryTextBlockStyle}"
                                    TextWrapping="Wrap" />

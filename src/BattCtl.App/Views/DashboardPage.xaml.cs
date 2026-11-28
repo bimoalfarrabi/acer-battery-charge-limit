@@ -102,16 +102,21 @@ public sealed partial class DashboardPage : Page
 
     // The notice wording follows the engaged sub-state, and LimitState is
     // collapsed while engaged so the paused explanation is not duplicated.
+    // The collapsed line would otherwise hide the saved limit, so the notice
+    // carries it.
     private void SyncCalibrationNotice()
     {
         var engaged = ViewModel.CalibrationEngaged;
         LimitState.Visibility = engaged ? Visibility.Collapsed : Visibility.Visible;
 
+        var saved = ViewModel.SavedLimitText;
+        var suffix = engaged ? $" (saved limit: {saved})" : string.Empty;
+
         CalibrationNoticeText.Text = ViewModel.IsCalibrationActive
-            ? "Paused while battery calibration is running"
+            ? "Paused while battery calibration is running" + suffix
             : ViewModel.IsCalibrationPending
-                ? "Paused while battery calibration starts"
-                : "Paused while the calibration state is verified";
+                ? "Paused while battery calibration starts" + suffix
+                : "Paused while the calibration state is verified" + suffix;
     }
 
     // A line that can legitimately be empty (AC with no flow, or an unconfirmed

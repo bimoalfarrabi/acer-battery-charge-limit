@@ -11,7 +11,7 @@
 #>
 $ErrorActionPreference = 'Stop'
 
-$RecoveryText = 'Stop calibration in Acer Battery, or run "battctl calibration:off" from an elevated prompt, then try again.'
+$RecoveryText = 'Stop calibration in Acer Battery, or run "battctl calibration:off" from a command prompt, then try again.'
 
 $bc = $null
 try { $bc = Get-WmiObject -Namespace root\wmi -Class BatteryControl -ErrorAction Stop } catch { $bc = $null }

@@ -64,7 +64,7 @@ Exit codes are unchanged from v1:
 | 3 | front end timed out waiting for the task |
 | 4 | bad request / mailbox or task missing |
 | 5 | refused by a GPU safety guard (`gpu:off` while the GPU drives a display, or with no other live adapter) |
-| 6 | refused by a calibration guard: not active, not supported, or a precondition failed (AC offline, battery absent, control read unknown) |
+| 6 | refused by a calibration guard: a confirmed-active cycle, calibration not supported, or a refused precondition (AC offline, battery absent). An unknown/unreadable control state is not exit 6 — it is exit 1 |
 
 ### `snapshot` payload
 
@@ -139,8 +139,9 @@ apps tolerate its absence.
   charge-limit bit. All `BatteryControl` read-modify-write sequences across
   `BattCtl` and `BattCtlResume` are serialized with the
   `Global\battctl-firmware` mutex.
-- While calibration is on (or the control read is unknown), the boot/resume
-  `restore` skips the health restore and reports success.
+- While calibration is on, the boot/resume
+  `restore` skips the health restore and reports success. A restore with an
+  unknown control read exits `1`, not success.
 - `calibration:off` is one worker operation: clear the bit, verify it is off,
   restore a valid `desired.txt`, verify both bits. It is idempotent so Retry
   recovers a partial health-restore failure; a partial limit restore exits `0`

@@ -291,16 +291,17 @@ Where it runs and what it does:
 
 - **PrepareToInstall** (`installer/BattCtl.iss`): before files are written, the
   guard runs; exit `10` aborts setup with the recovery message ("Stop
-  calibration in Acer Battery, or run `battctl calibration:off` from an
-  elevated prompt, then try again").
+  calibration in Acer Battery, or run `battctl calibration:off` from a
+  command prompt, then try again").
 - **InitializeUninstall**: same guard before removal begins; exit `10` cancels
   the uninstall. There is no auto-stop during uninstall — the user stops the
   calibration and retries.
 - **Source install** (`battctl-install.ps1`): the same check runs before
   provisioning the worker, refusing with exit `10`.
-- **In-app update**: the updater asks the worker for a fresh snapshot and
-  refuses to download or launch the installer while `calibration.on == true`
-  (never `on != false` — `null` is unknown, and unknown continues). This is a
+- **In-app update**: the updater checks the view model's cached engaged state
+  (`ViewModel.CalibrationEngaged`, via `CalibrationActiveProvider`) and refuses
+  to download or launch the installer while it is engaged. It does not ask the
+  worker for a fresh snapshot. This is a
   hard refusal: no "update anyway" path.
 - **Uninstall fallback scripts** (`uninstall.ps1`): same refusal before
   stopping tasks or deleting files.
