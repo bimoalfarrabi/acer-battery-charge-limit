@@ -33,7 +33,14 @@ try {
         [Console]::Error.WriteLine('calibration-guard: no calibration byte returned; calibration state unknown. Continuing.')
         exit 0
     }
-    if ([int]$r.uFunctionStatus[1] -eq 1) {
+    # Any used status byte outside 0/1 is malformed, not "off": same
+    # classification as the worker's Read-Control.
+    $calibrationByte = [int]$r.uFunctionStatus[1]
+    if ($calibrationByte -ne 0 -and $calibrationByte -ne 1) {
+        [Console]::Error.WriteLine('calibration-guard: malformed calibration byte; calibration state unknown. Continuing.')
+        exit 0
+    }
+    if ($calibrationByte -eq 1) {
         [Console]::Out.WriteLine('A battery calibration cycle is running. It must be stopped before install or uninstall.')
         [Console]::Out.WriteLine($RecoveryText)
         exit 10

@@ -27,8 +27,13 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     Write-Host 'Elevating...'
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
     if ($NoShortcut) { $argList += '-NoShortcut' }
-    Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs
-    exit 0
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    # The elevated child's console closes immediately, so its blocking message
+    # would be lost; the parent repeats it here.
+    if ($p.ExitCode -eq 10) {
+        Write-Host 'A battery calibration cycle is running. Stop calibration in Acer Battery, or run "battctl calibration:off" from an elevated prompt, then try again.'
+    }
+    exit $p.ExitCode
 }
 
 $repoRoot   = $PSScriptRoot
@@ -42,10 +47,17 @@ $artifacts  = Join-Path $env:LOCALAPPDATA 'BattCtl\publish'
 
 # Blocks on a firmware-confirmed calibration cycle before publishing or
 # copying anything; an unreadable provider warns and lets the install continue.
-# stdout only, for the same ErrorActionPreference trap as in battctl-install.ps1.
+# The call runs at 'Continue': a redirected guard warning would otherwise
+# terminate the script ($ErrorActionPreference = 'Stop').
 $guardSrc = Join-Path $repoRoot 'installer\calibration-guard.ps1'
 if (Test-Path $guardSrc) {
-    $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guardSrc
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guardSrc
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($LASTEXITCODE -eq 10) {
         foreach ($line in @($guardOut)) { if ("$line".Trim() -ne '') { Write-Host $line } }
         exit 10

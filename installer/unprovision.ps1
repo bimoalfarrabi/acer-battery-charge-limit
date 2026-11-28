@@ -19,10 +19,17 @@ if ($KeepData -and $RemoveData) {
 
 # Blocks on a firmware-confirmed calibration cycle before tasks are removed;
 # an unreadable provider warns and lets the uninstall continue. The guard sits
-# beside this script.
+# beside this script; the call runs at 'Continue' so a stderr warning from the
+# guard cannot become a terminating error in non-console hosts.
 $GuardSrc = Join-Path $PSScriptRoot 'calibration-guard.ps1'
 if (Test-Path $GuardSrc) {
-    $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GuardSrc
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GuardSrc
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($LASTEXITCODE -eq 10) {
         foreach ($line in @($guardOut)) { if ("$line".Trim() -ne '') { Write-Host $line } }
         exit 10

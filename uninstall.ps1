@@ -26,15 +26,27 @@ if (-not $isAdmin) {
     $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`""
     )
+    # The elevated child's console closes immediately, so its blocking message
+    # would be lost; the parent repeats it here.
+    if ($p.ExitCode -eq 10) {
+        Write-Host 'A battery calibration cycle is running. Stop calibration in Acer Battery, or run "battctl calibration:off" from an elevated prompt, then try again.'
+    }
     exit $p.ExitCode
 }
 
 # Blocks on a firmware-confirmed calibration cycle before any task or file is
-# removed; an unreadable provider warns and lets the uninstall continue. stdout
-# only, for the same ErrorActionPreference trap as in battctl-install.ps1.
+# removed; an unreadable provider warns and lets the uninstall continue. The
+# call runs at 'Continue': a redirected guard warning would otherwise become a
+# terminating error in non-console hosts.
 $GuardSrc = Join-Path $PSScriptRoot 'installer\calibration-guard.ps1'
 if (Test-Path $GuardSrc) {
-    $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GuardSrc
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GuardSrc
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($LASTEXITCODE -eq 10) {
         foreach ($line in @($guardOut)) { if ("$line".Trim() -ne '') { Write-Host $line } }
         exit 10

@@ -152,8 +152,8 @@ begin
 
   // ExtractTemporaryFile is install-time only (the uninstaller carries no
   // [Files] data), so this runs the copy installed to {app}\install; the files
-  // are removed only after this function returns True. An install older than
-  // the guard has no file here, and a missing check does not block.
+  // are removed only after this function returns True. A missing guard file
+  // (for example removed by hand) does not block.
   GuardPath := ExpandConstant('{app}\install\calibration-guard.ps1');
   if FileExists(GuardPath) then
   begin
@@ -161,7 +161,9 @@ begin
     begin
       if GuardExitCode = 10 then
       begin
-        MsgBox(CalibrationBlockedMsg, mbError, MB_OK);
+        // SuppressibleMsgBox so an unattended (/SILENT or /VERYSILENT)
+        // uninstall reports instead of hanging on a dialog.
+        SuppressibleMsgBox(CalibrationBlockedMsg, mbError, MB_OK, IDOK);
         Result := False;
         Exit;
       end;
