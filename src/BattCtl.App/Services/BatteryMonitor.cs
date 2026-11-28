@@ -2,6 +2,9 @@ using System.Diagnostics;
 using Microsoft.UI.Dispatching;
 using Windows.Devices.Power;
 using Windows.System.Power;
+// Aliased: both SDKs ship a PowerManager, and only the App SDK one carries
+// the suspend/resume notification.
+using AppPowerManager = Microsoft.Windows.System.Power.PowerManager;
 
 namespace BattCtl.App.Services;
 
@@ -81,6 +84,10 @@ public sealed class BatteryMonitor : IDisposable
     // reset, snapshot refresh).
     public event EventHandler? Resumed;
 
+    // Both resume paths funnel through one coalesced raise: the OS event and
+    // the wall-gap fallback can both signal the same resume.
+    private DateTime _lastResumedRaise = DateTime.MinValue;
+
     // Subscribes the OS events and creates the 1 Hz staleness timer. The timer
     // runs until SetSampling(false) stops it, so the dashboard is live from
     // startup even before the window reports its first visibility state.
@@ -90,6 +97,9 @@ public sealed class BatteryMonitor : IDisposable
         PowerManager.BatteryStatusChanged += OnPowerManagerChanged;
         PowerManager.PowerSupplyStatusChanged += OnPowerManagerChanged;
         PowerManager.RemainingDischargeTimeChanged += OnPowerManagerChanged;
+        // Catches a sleep while the window is hidden, where no timer tick
+        // runs; the wall-gap check stays as the fallback.
+        AppPowerManager.SystemSuspendStatusChanged += OnSystemSuspendStatusChanged;
         if (_battery is not null)
         {
             _battery.ReportUpdated += OnReportUpdated;
@@ -153,6 +163,7 @@ public sealed class BatteryMonitor : IDisposable
             PowerManager.BatteryStatusChanged -= OnPowerManagerChanged;
             PowerManager.PowerSupplyStatusChanged -= OnPowerManagerChanged;
             PowerManager.RemainingDischargeTimeChanged -= OnPowerManagerChanged;
+            AppPowerManager.SystemSuspendStatusChanged -= OnSystemSuspendStatusChanged;
         }
         catch
         {
@@ -186,6 +197,32 @@ public sealed class BatteryMonitor : IDisposable
 
     private void OnReportUpdated(Battery sender, object args) => RequestDispatch();
 
+    // App SDK power events arrive off-thread; the raise itself must run on
+    // the dispatcher, after the refresh.
+    private void OnSystemSuspendStatusChanged(object? sender, object args) =>
+        _dispatcher.TryEnqueue(RaiseResumed);
+
+    // UI thread only. Refresh first, then raise, so handlers reconcile
+    // against fresh telemetry. A second signal within the window is the same
+    // resume reaching both paths, not a new one.
+    private void RaiseResumed()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        if (now - _lastResumedRaise < TimeSpan.FromSeconds(2))
+        {
+            return;
+        }
+
+        _lastResumedRaise = now;
+        Refresh();
+        Resumed?.Invoke(this, EventArgs.Empty);
+    }
+
     private void OnTimerTick(DispatcherQueueTimer sender, object args)
     {
         var stopGap = _stopwatch.Elapsed - _lastStopwatch;
@@ -194,13 +231,11 @@ public sealed class BatteryMonitor : IDisposable
         _lastWall = DateTime.UtcNow;
 
         // Wall clock jumped while the stopwatch barely advanced: the machine
-        // slept between ticks. Force a fresh read and raise unconditionally,
-        // because a percent that changed during sleep must still repaint.
+        // slept between ticks. Fallback for when the OS suspend event never
+        // reached us; RaiseResumed forces the read and coalesces.
         if (wallGap >= WallGapThreshold && stopGap <= TimeSpan.FromSeconds(2))
         {
-            Refresh();
-            // Synchronous on the UI thread, after the forced refresh above.
-            Resumed?.Invoke(this, EventArgs.Empty);
+            RaiseResumed();
             return;
         }
 
@@ -299,10 +334,14 @@ public sealed class BatteryMonitor : IDisposable
             {
                 powerOnline = PowerManager.PowerSupplyStatus switch
                 {
-                    PowerSupplyStatus.NotPresent => null,
+                    // NotPresent is the charger being unreported; with a
+                    // battery in the machine that is running on battery, so
+                    // AC loss must read as false for the session evidence.
+                    PowerSupplyStatus.NotPresent => present ? false : null,
                     PowerSupplyStatus.Adequate => true,
                     PowerSupplyStatus.Inadequate => true,
-                    _ => false // NotRequired
+                    // Unnamed enum values read as unknown, never a guess.
+                    _ => null,
                 };
             }
             catch

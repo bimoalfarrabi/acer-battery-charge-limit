@@ -34,8 +34,9 @@ public sealed class PowerRequest : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr handle);
 
-    // The OS reads the reason string for power diagnostics long after the
-    // create call, so the pointer handed over must stay valid until release.
+    // PowerCreateRequest copies the context into the request object at create
+    // time, so the string does not have to outlive the call — the pin is kept
+    // for the request's lifetime anyway, as the design requires.
     [StructLayout(LayoutKind.Sequential)]
     private struct POWER_REQUEST_CONTEXT
     {
@@ -58,6 +59,11 @@ public sealed class PowerRequest : IDisposable
     private GCHandle _reasonPin;
     private IntPtr _handle;
     private bool _raised;
+    private bool _disposed;
+
+    // Non-Win32 sentinel for the managed-exception path; 0 means the last
+    // API call succeeded, so this must never collide with a real code.
+    private const int ManagedFailureSentinel = -1;
 
     // The Win32 error from the most recent failed call, for diagnostics only.
     public int LastWin32Error { get; private set; }
@@ -70,6 +76,11 @@ public sealed class PowerRequest : IDisposable
         if (_raised)
         {
             return true;
+        }
+
+        if (_disposed)
+        {
+            return false;
         }
 
         LastWin32Error = 0;
@@ -94,6 +105,7 @@ public sealed class PowerRequest : IDisposable
             if (_handle == IntPtr.Zero || _handle == new IntPtr(InvalidHandleValue))
             {
                 LastWin32Error = Marshal.GetLastWin32Error();
+                _handle = IntPtr.Zero;
                 Release();
                 return false;
             }
@@ -111,6 +123,7 @@ public sealed class PowerRequest : IDisposable
         catch
         {
             // A failed system request must never take the caller down.
+            LastWin32Error = ManagedFailureSentinel;
             Release();
             return false;
         }
@@ -150,5 +163,9 @@ public sealed class PowerRequest : IDisposable
         }
     }
 
-    public void Dispose() => Release();
+    public void Dispose()
+    {
+        _disposed = true;
+        Release();
+    }
 }

@@ -103,6 +103,9 @@ public sealed class CalibrationSession
         if (state == BatteryState.Discharging)
         {
             _sawDischarge = true;
+            // A new discharge starts a fresh chain: the previous recharge no
+            // longer counts, but the low point stays reached.
+            _sawRecharge = false;
             if (percent <= 10)
             {
                 _sawLow = true;
@@ -116,7 +119,13 @@ public sealed class CalibrationSession
         {
             if (_sawDischarge)
             {
-                _sawRecharge = true;
+                // Evidence only counts a recharge that started from the low
+                // point; the phase still shows the recharge step either way.
+                if (_sawLow)
+                {
+                    _sawRecharge = true;
+                }
+
                 CurrentPhase = Phase.Recharging;
             }
             else
@@ -127,10 +136,10 @@ public sealed class CalibrationSession
             return;
         }
 
-        // NotCharging at 100% before any discharge: the charge-to-full step
-        // finished. NotCharging below 100% is left alone — an idle pack on AC
-        // is not evidence of any phase.
-        if (state == BatteryState.NotCharging && percent == 100 && !_sawDischarge)
+        // NotCharging at 100%: a full idle pack. The claimable chain was
+        // handled above; anything else maps to the charge step so the UI
+        // never says "Recharging" on a pack that is already full and idle.
+        if (state == BatteryState.NotCharging && percent == 100)
         {
             CurrentPhase = Phase.ChargingToFull;
         }
