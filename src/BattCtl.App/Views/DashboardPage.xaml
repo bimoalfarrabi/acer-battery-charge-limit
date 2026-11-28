@@ -69,13 +69,16 @@
                             </StackPanel>
                         </Grid>
                         
-                        <!-- Calibration notice -->
+                        <!-- Calibration notice: shown for every engaged state
+                             (running, starting, being verified). -->
                         <StackPanel x:Name="CalibrationNotice"
                                     Spacing="10"
-                                    Visibility="{x:Bind ViewModel.IsCalibrationActive, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
-                            <TextBlock Text="Paused while battery calibration is running"
-                                       Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                                    Visibility="{x:Bind ViewModel.CalibrationEngaged, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <TextBlock x:Name="CalibrationNoticeText"
+                                       Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                       TextWrapping="Wrap" />
                             <Button Content="View calibration"
+                                    HorizontalAlignment="Left"
                                     Click="ViewCalibration_Click" />
                         </StackPanel>
 
