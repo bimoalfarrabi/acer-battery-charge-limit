@@ -886,10 +886,19 @@ public sealed class MainViewModel : ObservableObject
             else
             {
                 // Unknown AC state: release — the machine may sleep, but we
-                // must not claim a keep-awake we cannot justify — and warn
-                // without clobbering a different calibration warning.
+                // must not claim a keep-awake we cannot justify. Only a
+                // running calibration should see the verification warning;
+                // while idle, clear any stale one instead of claiming
+                // "Calibration is still on."
                 _powerRequest.Release();
-                ShowAcVerifyWarning();
+                if (CalibrationEngaged)
+                {
+                    ShowAcVerifyWarning();
+                }
+                else
+                {
+                    ClearAcVerifyWarning();
+                }
             }
 
             if (CalibrationEngaged && reading.PowerOnline == false &&
@@ -959,7 +968,11 @@ public sealed class MainViewModel : ObservableObject
         }
 
         // Worker confirms explicitly false: a real AC loss, safe to stop.
+        // The wake request is released here even if the stop below later
+        // returns still-on or unverified: on a confirmed AC loss the
+        // keep-awake is no longer justified.
         _acVerifyWarningActive = false;
+        _powerRequest.Release();
         await StopCalibrationAsync("The power adapter was disconnected.", fromAc: true);
     }
 
