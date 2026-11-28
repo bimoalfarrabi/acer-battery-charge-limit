@@ -108,7 +108,10 @@ function Read-Control {
     # single-bit Read-Limit stays for the non-calibration paths.
     try {
         $r = $bc.GetBatteryHealthControlStatus([byte]1, [byte]1, [byte[]]@(0, 0))
-        if ([int]$r.uReturn[0] -ne 0) { return $null }
+        # Same short-array hazard as uFunctionStatus below: a null or short
+        # uReturn indexes as $null and [int]$null is 0, which would read as
+        # success. Fail closed unless the array proves a real 0 return.
+        if ($null -eq $r.uReturn -or $r.uReturn.Count -lt 1 -or [int]$r.uReturn[0] -ne 0) { return $null }
         # PowerShell indexes past a short array as $null and [byte]$null becomes
         # 0, which would read a short uFunctionStatus as "calibration off" — so
         # a null or short array is unknown, fail closed.
