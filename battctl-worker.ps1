@@ -109,6 +109,10 @@ function Read-Control {
     try {
         $r = $bc.GetBatteryHealthControlStatus([byte]1, [byte]1, [byte[]]@(0, 0))
         if ([int]$r.uReturn[0] -ne 0) { return $null }
+        # PowerShell indexes past a short array as $null and [byte]$null becomes
+        # 0, which would read a short uFunctionStatus as "calibration off" — so
+        # a null or short array is unknown, fail closed.
+        if ($null -eq $r.uFunctionStatus -or $r.uFunctionStatus.Count -lt 2) { return $null }
         $statusBytes = [byte[]]@($r.uFunctionStatus[0], $r.uFunctionStatus[1], $r.uFunctionStatus[2],
             $r.uFunctionStatus[3], $r.uFunctionStatus[4])
         # A malformed byte is unknown, never "off": any used status byte outside
@@ -509,7 +513,7 @@ function Get-BatteryTelemetry {
     return $battery
 }
 
-function Get-SnapshotJson([bool]$supported) {
+function Get-SnapshotJson([Nullable[bool]]$supported) {
     $desiredValue = $null
     try {
         $desiredText = [IO.File]::ReadAllText($DesiredPath)
@@ -534,29 +538,39 @@ function Get-SnapshotJson([bool]$supported) {
         on = $null
         startedAt = $null
     }
-    if ($supported) {
-        # One control read under the firmware lock so a mailbox command or a
-        # direct restore run cannot interleave with it. A failed read leaves
-        # limitOn null and calibration unknown (both null).
-        $control = $null
-        try { $control = Invoke-FirmwareLocked { Read-Control } } catch { $control = $null }
-        if ($null -ne $control) {
-            $limitOn = $control.HealthOn
-            $calibration.supported = $control.CalibrationSupported
-            $calibration.on = $control.CalibrationOn
+    # $supported is three-state: $true = provider present, $false = provider
+    # missing (the only state allowed to claim "calibration unsupported"),
+    # $null = the snapshot itself failed for an unknown reason — no control
+    # read, everything about support stays null. Never coerce to [bool]: a
+    # null would silently become $false.
+    if ($null -ne $supported) {
+        if ($supported) {
+            # One control read under the firmware lock so a mailbox command or a
+            # direct restore run cannot interleave with it. A failed read leaves
+            # limitOn null and calibration unknown (both null).
+            $control = $null
+            try { $control = Invoke-FirmwareLocked { Read-Control } } catch { $control = $null }
+            if ($null -ne $control) {
+                $limitOn = $control.HealthOn
+                $calibration.supported = $control.CalibrationSupported
+                $calibration.on = $control.CalibrationOn
+            }
+        } else {
+            # Degraded provider path: the only payload allowed to claim
+            # "calibration unsupported" is the no-provider one.
+            $calibration.supported = $false
         }
-    } else {
-        # Degraded provider path: the only payload allowed to claim
-        # "calibration unsupported" is the no-provider one.
-        $calibration.supported = $false
     }
+
+    $supportedValue = $null
+    if ($null -ne $supported) { $supportedValue = [bool]$supported }
 
     $battery = Get-BatteryTelemetry
     $snapshot = [ordered]@{
         schema = 4
         limitOn = $limitOn
         desired = $desiredValue
-        supported = [bool]$supported
+        supported = $supportedValue
         calibration = $calibration
         battery = $battery
         gpu = (Get-GpuSnapshotObject)
@@ -740,7 +754,9 @@ if ($command -eq 'snapshot') {
     $snapshotJson = $null
     try { $snapshotJson = Get-SnapshotJson $true } catch {
         $snapshotCode = 1
-        $snapshotJson = Get-SnapshotJson $false
+        # The snapshot failed for an unknown reason — report unknown state, not
+        # "unsupported" (only the no-provider path may claim that).
+        $snapshotJson = Get-SnapshotJson $null
     }
     Write-SnapshotResult $snapshotJson $snapshotCode
 }
@@ -924,10 +940,10 @@ if ($command -like 'calibration:*') {
             $savedWord = if ($saved -eq 1) { 'ON (80%)' } else { 'OFF (100%)' }
             $limitLine = 'Battery calibration: OFF. Saved limit already in place: ' + $savedWord + '.'
             if ($healthNow -ne $saved) {
-                # The read-back is the source of truth, even over a failed write:
-                # an unchanged state surfaces as the health mismatch below.
-                $writeOk = $false
-                try { $writeOk = Write-Limit $saved } catch { $writeOk = $false }
+                # The write's return is not consulted on purpose: the read-back
+                # below is the source of truth, and an unchanged state surfaces
+                # as the health mismatch.
+                try { $null = Write-Limit $saved } catch { }
                 Start-Sleep -Milliseconds 700
                 $verifyControl = $null
                 try { $verifyControl = Read-Control } catch { $verifyControl = $null }
@@ -971,7 +987,8 @@ if ($command -like 'calibration:*') {
 # calibration lockout, so a mailbox calibration:on starting a cycle mid-write
 # can never interleave, and a running cycle refuses the write outright.
 if ($command -eq 'status') {
-    # Read-only, never refuses: reports the limit bit and the calibration bit.
+    # Read-only: reports the limit bit and the calibration bit. A null control
+    # read fails closed through the existing provider-failure exit (1).
     $statusControl = $null
     try { $statusControl = Invoke-FirmwareLocked { Read-Control } } catch { $statusControl = $null }
     if ($null -eq $statusControl) {
