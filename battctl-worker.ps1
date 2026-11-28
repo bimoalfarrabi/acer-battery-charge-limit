@@ -10,10 +10,14 @@ param(
     Pinned to Windows PowerShell 5.1 (Get-WmiObject is unavailable in PS7).
 
     Interface (root\WMI : BatteryControl):
-        SetBatteryHealthControl(uBatteryNo=1, uFunctionMask=1, uFunctionStatus=0|1, uReservedIn[5])
+        SetBatteryHealthControl(uBatteryNo=1, uFunctionMask, uFunctionStatus=0|1, uReservedIn[5])
         GetBatteryHealthControlStatus(uBatteryNo=1, uFunctionQuery=1, uReserved[2])
-      .uReturn[0]         = 0 on success
-      .uFunctionStatus[0] = 1 -> limit ON (80%) | 0 -> limit OFF (100%)
+      .uReturn[0]          = 0 on success
+      mask 1 (charge limit):
+        .uFunctionStatus[0] = 1 -> limit ON (80%) | 0 -> limit OFF (100%)
+      mask 2 (battery calibration):
+        .uFunctionStatus[1] = 1 -> cycle ON | 0 -> cycle OFF
+        .uFunctionList      = bit 2 set -> the firmware supports calibration
 
     Mailbox (C:\ProgramData\battctl\mailbox):
         request.txt : "<nonce>|<command>"
@@ -107,6 +111,12 @@ function Read-Control {
         if ([int]$r.uReturn[0] -ne 0) { return $null }
         $statusBytes = [byte[]]@($r.uFunctionStatus[0], $r.uFunctionStatus[1], $r.uFunctionStatus[2],
             $r.uFunctionStatus[3], $r.uFunctionStatus[4])
+        # A malformed byte is unknown, never "off": any used status byte outside
+        # 0/1 makes the whole read unusable so every caller fails closed on $null.
+        $healthByte = [int]$statusBytes[0]
+        $calibrationByte = [int]$statusBytes[1]
+        if ($healthByte -ne 0 -and $healthByte -ne 1) { return $null }
+        if ($calibrationByte -ne 0 -and $calibrationByte -ne 1) { return $null }
         return [pscustomobject]@{
             Ok = $true
             HealthOn = ([int]$statusBytes[0] -eq 1)
@@ -517,16 +527,17 @@ function Get-SnapshotJson([bool]$supported) {
     } catch { $installedAt = $null }
 
     $limitOn = $null
+    # Unknown until a control read proves otherwise: a transient read failure
+    # or mutex timeout must stay supported/on null, never "unsupported".
     $calibration = [ordered]@{
-        supported = $false
+        supported = $null
         on = $null
         startedAt = $null
     }
     if ($supported) {
         # One control read under the firmware lock so a mailbox command or a
         # direct restore run cannot interleave with it. A failed read leaves
-        # limitOn null and calibration degraded (supported false, on null), the
-        # same shape as the provider-missing payload below.
+        # limitOn null and calibration unknown (both null).
         $control = $null
         try { $control = Invoke-FirmwareLocked { Read-Control } } catch { $control = $null }
         if ($null -ne $control) {
@@ -534,6 +545,10 @@ function Get-SnapshotJson([bool]$supported) {
             $calibration.supported = $control.CalibrationSupported
             $calibration.on = $control.CalibrationOn
         }
+    } else {
+        # Degraded provider path: the only payload allowed to claim
+        # "calibration unsupported" is the no-provider one.
+        $calibration.supported = $false
     }
 
     $battery = Get-BatteryTelemetry
@@ -799,7 +814,11 @@ if ($command -like 'calibration:*') {
                 $savedWord = if ([int]$savedText.Trim() -eq 1) { 'ON (80%)' } else { 'OFF (100%)' }
             }
         } catch { $savedWord = 'none' }
-        $calBit = 'OFF'; if ($control.CalibrationOn) { $calBit = 'ON' }
+        $calBit = 'not supported'
+        if ($control.CalibrationSupported) {
+            $calBit = 'OFF'
+            if ($control.CalibrationOn) { $calBit = 'ON' }
+        }
         $line = ('Battery calibration: supported = {0}, cycle = {1}, limit = {2}, saved limit: {3}.' -f
             $control.CalibrationSupported, $calBit, (Describe ([int]$control.HealthOn)), $savedWord)
         if ($directMode) { Direct-Exit 0 $line }
@@ -903,25 +922,40 @@ if ($command -like 'calibration:*') {
             $healthNow = 0
             if ($control.HealthOn) { $healthNow = 1 }
             $savedWord = if ($saved -eq 1) { 'ON (80%)' } else { 'OFF (100%)' }
+            $limitLine = 'Battery calibration: OFF. Saved limit already in place: ' + $savedWord + '.'
             if ($healthNow -ne $saved) {
-                $restoreOk = $false
-                try { $restoreOk = Write-Limit $saved } catch { $restoreOk = $false }
-                if ($restoreOk) {
-                    Start-Sleep -Milliseconds 700
-                    $readBack = $null
-                    try { $readBack = Read-Limit } catch { $readBack = $null }
-                    if ($null -eq $readBack -or $readBack -ne $saved) { $restoreOk = $false }
+                # The read-back is the source of truth, even over a failed write:
+                # an unchanged state surfaces as the health mismatch below.
+                $writeOk = $false
+                try { $writeOk = Write-Limit $saved } catch { $writeOk = $false }
+                Start-Sleep -Milliseconds 700
+                $verifyControl = $null
+                try { $verifyControl = Read-Control } catch { $verifyControl = $null }
+                if ($null -eq $verifyControl) {
+                    # Cannot confirm what the firmware holds now: fail closed.
+                    if ($directMode) { Direct-Exit 1 'wrote the saved limit but control read-back failed' }
+                    Say 'ERROR: wrote the saved limit but control read-back failed.'
+                    Emit $nonce 1
                 }
-                if (-not $restoreOk) {
-                    # Exit 0 on purpose: calibration IS off; the app shows the
-                    # warning and its Retry calls calibration:off again.
+                if ($verifyControl.CalibrationOn) {
+                    # No longer "calibration off" — a failure, not the warning.
+                    if ($directMode) { Direct-Exit 1 'battery calibration is running again; the saved limit was not restored' }
+                    Say 'ERROR: battery calibration is running again; the saved limit was not restored.'
+                    Emit $nonce 1
+                }
+                $healthBack = 0
+                if ($verifyControl.HealthOn) { $healthBack = 1 }
+                if ($healthBack -ne $saved) {
+                    # Calibration is confirmed off: warning + exit 0 so the app
+                    # shows it and its Retry calls calibration:off again.
                     if ($directMode) { Direct-Exit 0 'WARNING: battery calibration is off, but the saved limit was not restored.' }
                     Say 'WARNING: battery calibration is off, but the saved limit was not restored.'
                     Emit $nonce 0
                 }
+                $limitLine = 'Battery calibration: OFF. Saved limit restored: ' + $savedWord + '.'
             }
-            if ($directMode) { Direct-Exit 0 ('Battery calibration: OFF. Saved limit restored: ' + $savedWord + '.') }
-            Say ('Battery calibration: OFF. Saved limit restored: ' + $savedWord + '.')
+            if ($directMode) { Direct-Exit 0 $limitLine }
+            Say $limitLine
             Emit $nonce 0
         }
         } catch {
@@ -1018,6 +1052,9 @@ if ($command -in @('on', 'off', 'toggle')) {
         Emit $nonce 0
         }
         } catch {
+            # Direct-Exit first: a direct run must not write a mailbox result
+            # (Emit would clobber result.txt with an empty nonce).
+            if ($directMode) { Direct-Exit 1 $_.Exception.Message }
             Say ('ERROR: ' + $_.Exception.Message)
             Emit $nonce 1
         }
