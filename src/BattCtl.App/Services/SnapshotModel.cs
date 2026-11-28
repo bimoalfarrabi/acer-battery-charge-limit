@@ -19,6 +19,9 @@ public sealed class Snapshot
     [JsonPropertyName("battery")]
     public BatteryInfo? Battery { get; set; }
 
+    [JsonPropertyName("calibration")]
+    public CalibrationInfo? Calibration { get; set; }
+
     [JsonPropertyName("gpu")]
     public GpuInfo? Gpu { get; set; }
 
@@ -66,6 +69,21 @@ public sealed class BatteryInfo
 
     [JsonPropertyName("estimatedMinutes")]
     public int? EstimatedMinutes { get; set; }
+}
+
+// Mirrors the worker's "calibration" snapshot object. Null means unknown for
+// every field: an unreadable provider must never be read as "unsupported" or
+// "off", so nothing here coerces to false.
+public sealed class CalibrationInfo
+{
+    [JsonPropertyName("supported")]
+    public bool? Supported { get; set; }
+
+    [JsonPropertyName("on")]
+    public bool? On { get; set; }
+
+    [JsonPropertyName("startedAt")]
+    public string? StartedAt { get; set; }
 }
 
 public sealed class GpuInfo

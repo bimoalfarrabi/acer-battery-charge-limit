@@ -18,6 +18,12 @@ public sealed class BatteryReading
     public int? Percent { get; init; }
     public BatteryState State { get; init; }
     public bool? PowerOnline { get; init; }
+
+    // A battery is actually there: a report exists and it is not NotPresent.
+    // HasValue only says a read completed; a desktop box can produce one with
+    // no battery at all, and that must not make the app claim a battery.
+    public bool Present { get; init; }
+
     public double? RateWatts { get; init; }
     public int? RemainingCapacityMWh { get; init; }
     public int? FullChargeCapacityMWh { get; init; }
@@ -69,6 +75,11 @@ public sealed class BatteryMonitor : IDisposable
 
     // Always raised on the UI thread captured in the constructor.
     public event EventHandler<BatteryReading>? ReadingChanged;
+
+    // Fired on the UI thread after the post-sleep forced refresh lands, so
+    // handlers see fresh telemetry before they reconcile (session evidence
+    // reset, snapshot refresh).
+    public event EventHandler? Resumed;
 
     // Subscribes the OS events and creates the 1 Hz staleness timer. The timer
     // runs until SetSampling(false) stops it, so the dashboard is live from
@@ -188,6 +199,8 @@ public sealed class BatteryMonitor : IDisposable
         if (wallGap >= WallGapThreshold && stopGap <= TimeSpan.FromSeconds(2))
         {
             Refresh();
+            // Synchronous on the UI thread, after the forced refresh above.
+            Resumed?.Invoke(this, EventArgs.Empty);
             return;
         }
 
@@ -255,12 +268,17 @@ public sealed class BatteryMonitor : IDisposable
             }
             catch
             {
-                // PowerManager unavailable: fall back to the report ratio.
-                if (report?.FullChargeCapacityInMilliwattHours is int fullCapacity && fullCapacity > 0 &&
-                    report.RemainingCapacityInMilliwattHours is int remaining && remaining >= 0)
-                {
-                    percent = Math.Clamp((int)Math.Round(remaining * 100.0 / fullCapacity), 0, 100);
-                }
+                // PowerManager unavailable: only the report ratio is left.
+            }
+
+            // The fallback lives here, not inside the catch: the OS getter can
+            // also return a value outside 0..100 (or null) without throwing,
+            // and the report ratio must cover that case too.
+            if (percent is null &&
+                report?.FullChargeCapacityInMilliwattHours is int fullCapacity && fullCapacity > 0 &&
+                report.RemainingCapacityInMilliwattHours is int remaining && remaining >= 0)
+            {
+                percent = Math.Clamp((int)Math.Round(remaining * 100.0 / fullCapacity), 0, 100);
             }
 
             var status = report?.Status;
@@ -271,6 +289,10 @@ public sealed class BatteryMonitor : IDisposable
                 BatteryStatus.Idle => BatteryState.NotCharging,
                 _ => BatteryState.Unknown
             };
+
+            // A report with NotPresent is a real answer from a machine with no
+            // battery; the read happened (HasValue) but there is no pack.
+            var present = report is not null && report.Status != BatteryStatus.NotPresent;
 
             bool? powerOnline;
             try
@@ -325,6 +347,7 @@ public sealed class BatteryMonitor : IDisposable
                 Percent = percent,
                 State = state,
                 PowerOnline = powerOnline,
+                Present = present,
                 RateWatts = rateWatts,
                 RemainingCapacityMWh = remainingCapacity,
                 FullChargeCapacityMWh = fullCharge,
@@ -355,6 +378,7 @@ public sealed class BatteryMonitor : IDisposable
             || candidate.Percent != current.Percent
             || candidate.State != current.State
             || candidate.PowerOnline != current.PowerOnline
+            || candidate.Present != current.Present
             || Round1(candidate.RateWatts) != Round1(current.RateWatts)
             || candidate.RemainingCapacityMWh != current.RemainingCapacityMWh
             || candidate.EstimatedMinutes != current.EstimatedMinutes

@@ -53,9 +53,11 @@ public sealed class BattCtlClient
 
     public async Task<BattCtlResult> SendCommandAsync(string command, CancellationToken cancellationToken)
     {
-        if (command is not ("on" or "off" or "toggle" or "status" or "gpu:status" or "gpu:on" or "gpu:off"))
+        if (command is not ("on" or "off" or "toggle" or "status" or "gpu:status" or "gpu:on" or "gpu:off"
+            or "calibration:on" or "calibration:off" or "calibration:status"))
         {
-            throw new ArgumentOutOfRangeException(nameof(command), command, "Command must be on, off, toggle, status, gpu:status, gpu:on, or gpu:off.");
+            throw new ArgumentOutOfRangeException(nameof(command), command,
+                "Command must be on, off, toggle, status, gpu:status, gpu:on, gpu:off, calibration:on, calibration:off, or calibration:status.");
         }
 
         var result = await ExecuteAsync(command, cancellationToken, allowSnapshotDegraded: false).ConfigureAwait(false);
@@ -281,6 +283,10 @@ public sealed class BattCtlClient
             3 => BattCtlError.Timeout,
             4 => BattCtlError.BadRequest,
             5 => BattCtlError.GpuRefused,
+            // Refusal, not failure: the worker emits its own explanation (no
+            // calibration bit, no battery, no charger, or a cycle already
+            // blocking the request). The payload stays the message.
+            6 => BattCtlError.CalibrationRefused,
             _ => BattCtlError.BadRequest
         };
 
@@ -301,7 +307,9 @@ public enum BattCtlError
     ProviderFailure,
     BadRequest,
     GpuRefused,
-    MailboxBusy
+    MailboxBusy,
+    // Appended last so existing numeric values stay stable for consumers.
+    CalibrationRefused
 }
 
 public sealed class BattCtlException : Exception
