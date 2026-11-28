@@ -205,10 +205,16 @@ battctl toggle     # flip the current state
 battctl gpu:status # dedicated GPU state
 battctl gpu:on     # enable the NVIDIA dGPU
 battctl gpu:off    # disable the NVIDIA dGPU (refused if it drives a display)
+battctl calibration:status # show calibration support and both firmware bits
+battctl calibration:off    # stop a running calibration and restore the limit
 ```
 
 `battctl gpu:off` refuses with exit `5` when the NVIDIA GPU is driving a display or
 no other adapter is active, so the screen can never go dark from the CLI.
+`battctl calibration:on` exists only inside the worker; the CLI deliberately does
+not expose it — start a calibration from the app. `battctl calibration:off`
+refuses with exit `6` when calibration is not active. `calibration:status`
+works whether calibration is running or not.
 
 `battctl on` and `battctl off` remember your choice in
 `C:\ProgramData\battctl\desired.txt`. The saved state is re-applied automatically after
@@ -225,6 +231,8 @@ Exit codes:
 | `3`  | timed out waiting for the task (WMI provider stuck -- `schtasks /end /tn BattCtl`), or another battctl request held the mailbox |
 | `4`  | bad argument, or the tool is not installed |
 | `5`  | GPU command refused by a safety guard |
+| `6`  | calibration command refused (not active, not supported, or a precondition failed) |
+| `10` | installer/update/uninstall blocked: a calibration cycle is confirmed active |
 
 ## Dedicated GPU
 
@@ -262,6 +270,11 @@ The limit is a firmware flag reachable through WMI:
   -> `.uFunctionStatus[0]` = `1` (ON / 80%) or `0` (OFF / 100%)
 - write: `SetBatteryHealthControl(uBatteryNo=1, uFunctionMask=1, uFunctionStatus=0|1, ...)`
 
+Calibration uses the same WMI class. Writes use `uFunctionMask=2` only, so a
+calibration command can never touch the charge-limit bit, and every
+read-modify-write across the `BattCtl` and `BattCtlResume` tasks is serialized
+with the `Global\battctl-firmware` mutex.
+
 The WMI instance is **only visible to an elevated caller**, which is why the work runs inside a
 `SYSTEM` scheduled task rather than prompting for UAC on every call. Each front end drops a
 nonce-tagged request into a mailbox file, triggers the task, waits for the matching result and
@@ -289,7 +302,8 @@ internal `snapshot` command that returns one line of JSON with the charge-limit 
 battery telemetry, and dedicated-GPU state:
 
 ```json
-{"schema":3,"limitOn":true,"desired":true,"supported":true,
+{"schema":4,"limitOn":true,"desired":true,"supported":true,
+ "calibration":{"supported":true,"on":false,"startedAt":null},
  "battery":{"present":true,"percent":79,"state":"NotCharging","powerOnline":true,
             "designCapacityMWh":57488,"fullChargeCapacityMWh":47463,"wearPercent":17.4,
             "cycleCount":44,"voltageMv":16337,"rateMw":null,
@@ -326,6 +340,46 @@ AC), remaining/full/design capacity, cycle count, and whether the 80% limit was 
 automatically. Sleep, shutdown, or a stopped task leave gaps, and the chart shows
 them as gaps instead of drawing a straight line. History is local only; uninstalling
 with the "also remove" option deletes it.
+
+## Battery calibration
+
+The app can run the firmware's real battery calibration (the one Acer Care
+Center exposes). The firmware charges to 100%, discharges to its low point
+while AC stays connected, then recharges to 100%. The whole cycle takes
+**12 hours or more**.
+
+```powershell
+battctl calibration:status # show calibration support and both firmware bits
+battctl calibration:off    # stop a running calibration and restore the limit
+```
+
+`calibration:on` exists only inside the SYSTEM worker. Start a calibration from
+the app's Health card, which asks for an inline confirmation and then shows the
+inferred phase (charging / discharging / recharging). The firmware has no
+reliable completion event, so the app reports what it can observe and never
+claims completion, a capacity improvement, or a finish time.
+
+Rules and safety behavior:
+
+- **Keep AC connected for the whole cycle.** The discharge runs with the
+  charger plugged in; do not unplug, hibernate, or shut down near 0%.
+- **Sleep interrupts the cycle.** The app holds a `SystemRequired` power
+  request while calibration is active on AC, but a manual sleep or shutdown
+  still pauses the firmware's work; it resumes when you return.
+- **Stop it manually after the recharge.** When the battery is back at 100%,
+  stop the calibration from the app (or `battctl calibration:off`). The
+  firmware does not reliably stop on its own.
+- Every health-mode write is locked out while calibration is on: `battctl
+  on`/`off`/`toggle` and the boot/resume restore refuse until calibration is
+  cleared.
+- Installer, in-app update, source install, and uninstall all run a read-only
+  guard (`installer/calibration-guard.ps1`) that refuses with exit `10` while
+  a calibration cycle is confirmed active. Stop the calibration first, then
+  retry.
+- `battctl calibration:off` clears the calibration bit, verifies it is off,
+  restores a valid saved limit from `desired.txt`, and verifies both bits. If
+  the limit restore only partially verifies, the command still succeeds (exit
+  `0`) with a WARNING so Retry can finish it.
 
 ## Supported models
 

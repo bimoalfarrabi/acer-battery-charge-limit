@@ -233,6 +233,9 @@ Phase 1 (versioning + installer + CI):
 - `installer/BattCtl.iss` (new)
 - `installer/provision.ps1` (new)
 - `installer/unprovision.ps1` (new)
+- `installer/calibration-guard.ps1` (new) — read-only guard; exit `10` only on a
+  firmware-confirmed running calibration, continues (exit `0`) when the state is
+  unknown
 - `build-installer.ps1` (new)
 - `.github/workflows/release.yml` (new)
 - `battctl-install.ps1` — add `-Quiet` (no self-elevation, no prompts)
@@ -274,3 +277,33 @@ Phase 2 (updater + UI):
 - No transactional rollback; provisioning is idempotent and the recovery is
   "run the installer again".
 - No code signing in this pass; document the SmartScreen warning and the checksum.
+
+## 10. Calibration guard (added in 1.5.0)
+
+`installer/calibration-guard.ps1` reads `BatteryControl` directly (it runs
+elevated as part of the installer) and reports whether a calibration cycle is
+confirmed active. Exit codes: `0` clear or unknown, `10` confirmed active.
+Missing provider, WMI failure, or a malformed status byte all continue with a
+warning — unknown is never treated as active, so a broken WMI stack cannot
+brick installs.
+
+Where it runs and what it does:
+
+- **PrepareToInstall** (`installer/BattCtl.iss`): before files are written, the
+  guard runs; exit `10` aborts setup with the recovery message ("Stop
+  calibration in Acer Battery, or run `battctl calibration:off` from an
+  elevated prompt, then try again").
+- **InitializeUninstall**: same guard before removal begins; exit `10` cancels
+  the uninstall. There is no auto-stop during uninstall — the user stops the
+  calibration and retries.
+- **Source install** (`battctl-install.ps1`): the same check runs before
+  provisioning the worker, refusing with exit `10`.
+- **In-app update**: the updater asks the worker for a fresh snapshot and
+  refuses to download or launch the installer while `calibration.on == true`
+  (never `on != false` — `null` is unknown, and unknown continues). This is a
+  hard refusal: no "update anyway" path.
+- **Uninstall fallback scripts** (`uninstall.ps1`): same refusal before
+  stopping tasks or deleting files.
+
+The guard only ever reads; it never writes firmware state and never stops the
+cycle itself.

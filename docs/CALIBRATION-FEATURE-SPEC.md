@@ -1,6 +1,6 @@
 # Battery calibration — implementation spec
 
-Status: approved scope (v1), implementation in progress.
+Status: implemented (v1); release pending one supervised real calibration cycle.
 Target machine: Acer Nitro AN515-57, Windows 11, Acer Battery 1.4.0.
 Reference behavior: Acer Care Center Battery Calibration.
 

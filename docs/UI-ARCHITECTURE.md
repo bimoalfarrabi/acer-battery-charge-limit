@@ -38,7 +38,12 @@ mailbox.
 
 `nonce` matches `^[0-9A-Za-z]{4,64}$`. `command` is one of
 `status`, `on`, `off`, `toggle`, `restore`, `snapshot`,
-`gpu:status`, `gpu:on`, `gpu:off`.
+`gpu:status`, `gpu:on`, `gpu:off`, `calibration:on`, `calibration:off`,
+`calibration:status`.
+
+`calibration:on` is worker-only: the CLI does not expose it, only the app sends
+it (via `battctl-worker.ps1` semantics through the mailbox). The CLI exposes
+`calibration:status` and `calibration:off`.
 
 `result.txt` — UTF-8, no BOM, line-oriented:
 
@@ -59,6 +64,7 @@ Exit codes are unchanged from v1:
 | 3 | front end timed out waiting for the task |
 | 4 | bad request / mailbox or task missing |
 | 5 | refused by a GPU safety guard (`gpu:off` while the GPU drives a display, or with no other live adapter) |
+| 6 | refused by a calibration guard: not active, not supported, or a precondition failed (AC offline, battery absent, control read unknown) |
 
 ### `snapshot` payload
 
@@ -67,10 +73,11 @@ The UI parses line 2 and ignores the rest. Shape:
 
 ```json
 {
-  "schema": 3,
+  "schema": 4,
   "limitOn": true,
   "desired": true,
   "supported": true,
+  "calibration": { "supported": true, "on": false, "startedAt": null },
   "battery": {
     "present": true,
     "percent": 80,
@@ -115,6 +122,39 @@ and the charge-limit restore must never gain that failure mode. `gpu:off` is
 refused (exit 5) when the NVIDIA adapter is driving a display or when no other
 adapter is; `gpu:on` never refuses.
 
+### Calibration
+
+The `calibration` object is additive since schema 4; old apps ignore it and new
+apps tolerate its absence.
+
+- Supported payload, control read OK: `supported` is `uFunctionList` bit 2,
+  `on` is `uFunctionStatus[1]`, `startedAt` is always `null` in v1 (the
+  firmware reports no start time).
+- Supported payload, control read failed: `supported: null`, `on: null`.
+- Degraded payload (`BatteryControl` missing): `supported: false`, `on: null`,
+  `startedAt: null`.
+- Every guard must test `on == true`, never `on != false` — `null` means
+  unknown and must not read as "off".
+- Calibration writes use `uFunctionMask=2` only, so they never touch the
+  charge-limit bit. All `BatteryControl` read-modify-write sequences across
+  `BattCtl` and `BattCtlResume` are serialized with the
+  `Global\battctl-firmware` mutex.
+- While calibration is on (or the control read is unknown), the boot/resume
+  `restore` skips the health restore and reports success.
+- `calibration:off` is one worker operation: clear the bit, verify it is off,
+  restore a valid `desired.txt`, verify both bits. It is idempotent so Retry
+  recovers a partial health-restore failure; a partial limit restore exits `0`
+  with a WARNING.
+
+App lifecycle while calibration runs: the Health card asks for an inline
+confirmation and then shows the inferred phase (charging / discharging /
+recharging) with no ETA, completion, or capacity claims; the Dashboard shows
+the paused limit; the tray gains Open/Stop entries; live sampling runs at 1 Hz
+even while the window is hidden; a `SystemRequired` power request prevents idle
+sleep while calibration is active on AC; calibration auto-stops after two
+consecutive off-AC readings; quit shows a calibration-aware dialog; and the
+in-app updater refuses hard while calibration is active.
+
 ### Verified telemetry sources (2026-10-30, Acer Nitro AN515-57, AP18E8M)
 
 Probed live on this machine. These facts override any assumption:
@@ -155,7 +195,8 @@ Consequences the worker MUST implement:
   the UI must not depend on it.
 
 Expected snapshot on this machine right now: `limitOn: true`, `desired: true`,
-`supported: true`, `battery.percent: 79`, `battery.state: "NotCharging"`,
+`supported: true`, `calibration.supported: true`, `calibration.on: false`,
+`calibration.startedAt: null`, `battery.percent: 79`, `battery.state: "NotCharging"`,
 `battery.powerOnline: true`, `designCapacityMWh: 57488`, `fullChargeCapacityMWh: 47463`,
 `wearPercent: 17.4`, `cycleCount: 44`, `voltageMv: 16337`, `rateMw: null`,
 `estimatedMinutes: null`, `gpu.present: true`, `gpu.enabled: true`,
@@ -238,7 +279,7 @@ record per sample to `C:\ProgramData\battctl\history\battery-yyyyMMdd.jsonl`,
 keeps 90 days, and never touches the mailbox or `BatteryControl`. The app reads
 the files read-only through `Services/HistoryStore.cs`.
 
-- Record schema v1 is separate from snapshot schema 3: `v`, `t` (UTC), `pct`,
+- Record schema v1 is separate from snapshot schema 4: `v`, `t` (UTC), `pct`,
   `state`, `ac`, `rateMw`, `remMWh`, `fullMWh`, `designMWh`, `cycleCount`,
   `limitSet`.
 - `limitSet` comes from `desired.txt`; it means "the 80% limit was set", not a

@@ -6,7 +6,7 @@
     (https://jrsoftware.org/isdl.php); the release CI uses the runner's copy.
 #>
 param(
-    [string]$Version = '1.2.0',
+    [string]$Version = '1.5.0',
     [ValidateSet('Release', 'Debug')]
     [string]$Configuration = 'Release',
     [string]$ArtifactsPath = "$env:LOCALAPPDATA\BattCtl\installer-artifacts"
