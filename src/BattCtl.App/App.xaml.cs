@@ -93,25 +93,21 @@ public partial class App : Application
                     _tray.SetTooltip(ViewModel.TrayTooltip);
                 }
 
-                if (eventArgs.PropertyName is "" or nameof(MainViewModel.IsCalibrationActive)
-                    or nameof(MainViewModel.IsCalibrationUnverified)
-                    or nameof(MainViewModel.IsCalibrationPending))
+                if (eventArgs.PropertyName is "" or nameof(MainViewModel.CalibrationEngaged))
                 {
-                    _tray.SetCalibrationActive(
-                        ViewModel.IsCalibrationActive || ViewModel.IsCalibrationUnverified);
+                    _tray.SetCalibrationActive(ViewModel.CalibrationEngaged);
                     _tray.SetLimitEnabled(ViewModel.LimitToggleEnabled);
                 }
             };
             _tray.SetTooltip(ViewModel.TrayTooltip);
-            _tray.SetCalibrationActive(
-                ViewModel.IsCalibrationActive || ViewModel.IsCalibrationUnverified);
+            _tray.SetCalibrationActive(ViewModel.CalibrationEngaged);
             _tray.SetLimitEnabled(ViewModel.LimitToggleEnabled);
         }
 
         // Update install must never run while a firmware calibration is on —
-        // including an unverified start whose confirmation read has not landed.
-        UpdateService.CalibrationActiveProvider = () =>
-            ViewModel.IsCalibrationActive || ViewModel.IsCalibrationUnverified || ViewModel.IsCalibrationPending;
+        // including a pending start whose command was already written, or an
+        // unverified one whose confirmation read has not landed.
+        UpdateService.CalibrationActiveProvider = () => ViewModel.CalibrationEngaged;
 
         // A second launch (or the single-instance redirect in Program) shows the
         // window; Program's own handler only calls Activate(), which cannot
@@ -159,7 +155,7 @@ public partial class App : Application
 
         // Pending covers an in-flight start or stop: a start already written to
         // the worker can still turn calibration on, so quitting now is unsafe.
-        if (!ViewModel.IsCalibrationActive && !ViewModel.IsCalibrationUnverified && !ViewModel.IsCalibrationPending)
+        if (!ViewModel.CalibrationEngaged)
         {
             Quit();
             return;
@@ -182,7 +178,11 @@ public partial class App : Application
             {
                 XamlRoot = xamlRoot,
                 Title = "Battery calibration is running",
-                Content = "Calibration is still running. Quitting with it on leaves the cycle to the firmware; the app will no longer keep the machine awake.",
+                // A pending or unverified start may still turn the cycle on; a
+                // confirmed active one is definitely running.
+                Content = ViewModel.IsCalibrationActive
+                    ? "Calibration is still running. Quitting with it on leaves the cycle to the firmware; the app will no longer keep the machine awake."
+                    : "A calibration start is in flight and may still turn the cycle on. Quitting now leaves its outcome to the firmware; the app will no longer keep the machine awake.",
                 PrimaryButtonText = "Stop calibration and quit",
                 SecondaryButtonText = "Leave calibration on and quit",
                 CloseButtonText = "Keep BattCtl running",
@@ -194,9 +194,10 @@ public partial class App : Application
             {
                 case ContentDialogResult.Primary:
                     var stopped = await ViewModel.StopCalibrationAsync();
-                    // StopCalibrationAsync decides from a fresh snapshot; only a
-                    // fresh "still on" keeps the app alive.
-                    if (ViewModel.IsCalibrationActive || ViewModel.IsCalibrationUnverified)
+                    // StopCalibrationAsync awaits any in-flight start first and
+                    // decides from a fresh snapshot; only a fresh "still on or
+                    // still pending/unverified" keeps the app alive.
+                    if (ViewModel.CalibrationEngaged)
                     {
                         // Use exactly what the view model observed; never claim
                         // the firmware "still reports on" when it may simply be
@@ -224,10 +225,11 @@ public partial class App : Application
                             Content = "Calibration stopped, but the saved charge limit was not restored. Quit anyway, or keep BattCtl running to fix it from Settings?",
                             PrimaryButtonText = "Quit anyway",
                             CloseButtonText = "Keep running",
-                            DefaultButton = ContentDialogButton.Primary,
+                            DefaultButton = ContentDialogButton.Close,
                         };
-                        // Only the explicit Quit anyway tears down. Escape,
-                        // clicking outside, or Close keeps the app running.
+                        // Only the explicit Quit anyway tears down. Enter,
+                        // Escape, clicking outside, or Close keeps the app
+                        // running.
                         if (await followUp.ShowAsync() != ContentDialogResult.Primary)
                         {
                             return;

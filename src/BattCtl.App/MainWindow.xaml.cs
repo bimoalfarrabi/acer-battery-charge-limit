@@ -91,7 +91,7 @@ public sealed partial class MainWindow : Window
         UpdateSampling();
 
         // Calibration flips the sampling rule (1 Hz even when hidden); any
-        // active-state change re-evaluates.
+        // engaged-state change re-evaluates.
         if (App.ViewModel is not null)
         {
             App.ViewModel.CalibrationActiveChanged += _ => UpdateSampling();
@@ -154,7 +154,7 @@ public sealed partial class MainWindow : Window
     // the window is. Settings needs no sampling otherwise.
     private void UpdateSampling()
     {
-        if (App.ViewModel?.IsCalibrationActive == true || App.ViewModel?.IsCalibrationUnverified == true)
+        if (App.ViewModel?.CalibrationEngaged == true)
         {
             App.ViewModel.Telemetry.SetSampling(true);
             return;
