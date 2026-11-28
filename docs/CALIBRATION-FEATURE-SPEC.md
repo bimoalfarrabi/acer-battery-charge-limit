@@ -128,8 +128,10 @@ call and returns a single object (or `$null` on any failure):
 - `CalibrationSupported` (bool, `([int]$uFunctionList -band 2) -ne 0`)
 - `FunctionList` (int), `FunctionStatus` (byte[5])
 
-Return `$null` when the call throws or `uReturn[0] -ne 0`. Do not reuse the
-existing `Read-Limit`: it stays as the non-calibration single-bit helper.
+Return `$null` when the call throws, when `uReturn[0] -ne 0`, or when either
+used status byte is outside `0`/`1`. A malformed status byte is unknown, never
+"off": every caller must fail closed. Do not reuse the existing `Read-Limit`:
+it stays as the non-calibration single-bit helper.
 
 ### Firmware mutex
 
