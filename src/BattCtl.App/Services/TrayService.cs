@@ -7,7 +7,11 @@ public interface ITrayService
     void Show();
     void Hide();
     void SetTooltip(string text);
+    void SetCalibrationActive(bool active);
+    void SetLimitEnabled(bool enabled);
     event Action? ToggleRequested;
+    event Action? CalibrationStopRequested;
+    event Action? CalibrationOpenRequested;
 }
 
 // Raw Shell_NotifyIcon behind the ITrayService seam.
@@ -41,10 +45,13 @@ public sealed class TrayService : ITrayService, IDisposable
     private const uint TpmRightButton = 0x0002;
     private const uint MfString = 0x0000;
     private const uint MfSeparator = 0x0800;
+    private const uint MfGrayed = 0x0002;
 
     private const int CmdShow = 1;
     private const int CmdToggle = 2;
     private const int CmdQuit = 3;
+    private const int CmdCalibrationOpen = 4;
+    private const int CmdCalibrationStop = 5;
 
     private static readonly WndProcDelegate WndProc = WndProcImpl;
     private static TrayService? _current;
@@ -56,10 +63,24 @@ public sealed class TrayService : ITrayService, IDisposable
     private uint _taskbarCreatedMessage;
     private string _tooltip = "Battery Charge Limit";
     private bool _visible;
+    private bool _calibrationActive;
+    private bool _limitEnabled = true;
 
     public event Action? ToggleRequested;
     public event Action? ShowRequested;
     public event Action? QuitRequested;
+    public event Action? CalibrationStopRequested;
+    public event Action? CalibrationOpenRequested;
+
+    public void SetCalibrationActive(bool active)
+    {
+        _calibrationActive = active;
+    }
+
+    public void SetLimitEnabled(bool enabled)
+    {
+        _limitEnabled = enabled;
+    }
 
     public void Initialize()
     {
@@ -228,7 +249,10 @@ public sealed class TrayService : ITrayService, IDisposable
         }
 
         AppendMenu(menu, MfString, CmdShow, "Open Battery Charge Limit");
-        AppendMenu(menu, MfString, CmdToggle, "Toggle 80% charge limit");
+        AppendMenu(menu, MfString, CmdCalibrationOpen, "Open calibration");
+        AppendMenu(menu, MfString | (_calibrationActive ? 0u : MfGrayed), CmdCalibrationStop, "Stop calibration");
+        AppendMenu(menu, MfSeparator, 0, null);
+        AppendMenu(menu, MfString | (_limitEnabled && !_calibrationActive ? 0u : MfGrayed), CmdToggle, "Toggle 80% charge limit");
         AppendMenu(menu, MfSeparator, 0, null);
         AppendMenu(menu, MfString, CmdQuit, "Quit");
 
@@ -248,6 +272,12 @@ public sealed class TrayService : ITrayService, IDisposable
                 break;
             case CmdToggle:
                 ToggleRequested?.Invoke();
+                break;
+            case CmdCalibrationOpen:
+                CalibrationOpenRequested?.Invoke();
+                break;
+            case CmdCalibrationStop:
+                CalibrationStopRequested?.Invoke();
                 break;
             case CmdQuit:
                 QuitRequested?.Invoke();

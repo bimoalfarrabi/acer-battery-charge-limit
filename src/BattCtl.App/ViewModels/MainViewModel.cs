@@ -18,6 +18,10 @@ public sealed class MainViewModel : ObservableObject
     private readonly BattCtlClient _client;
     private readonly SnapshotCache _cache;
     private readonly CancellationTokenSource _shutdownTokenSource = new();
+    private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
+    private readonly PowerRequest _powerRequest = new();
+    private readonly CalibrationSession _calibrationSession = new();
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _calibrationTimer;
 
     private Snapshot? _snapshot;
     private BatteryReading? _live;
@@ -33,12 +37,26 @@ public sealed class MainViewModel : ObservableObject
     private string? _reapplyMessage;
     private bool _reapplySucceeded;
 
+    // Calibration card state. _calibrationPending covers both directions of a
+    // round trip; _calibrationStopInFlight guards Stop's reentry separately,
+    // because a second Stop while the first is awaiting the worker must not
+    // queue a duplicate calibration:off behind it.
+    private bool _calibrationPending;
+    private bool _calibrationStopInFlight;
+    private bool _calibrationPendingIsStop;
+    private string? _calibrationWarningText;
+    private bool _calibrationWarningIsError;
+    private int _acOffStreak;
+    private bool _acStopFired;
+
     public MainViewModel(BattCtlClient client, SnapshotCache cache, DispatcherQueue dispatcher)
     {
         _client = client;
         _cache = cache;
+        _dispatcher = dispatcher;
         Telemetry = new BatteryMonitor(dispatcher);
         Telemetry.ReadingChanged += OnTelemetryReading;
+        Telemetry.Resumed += OnResumed;
         Telemetry.Start();
     }
 
@@ -47,13 +65,26 @@ public sealed class MainViewModel : ObservableObject
     public void Dispose()
     {
         Telemetry.ReadingChanged -= OnTelemetryReading;
+        Telemetry.Resumed -= OnResumed;
         Telemetry.Dispose();
+        StopCalibrationTimer();
+        _powerRequest.Dispose();
         Shutdown();
     }
 
     private void OnTelemetryReading(object? sender, BatteryReading reading)
     {
         _live = reading;
+
+        // The session infers its phase from live readings only, and AC loss
+        // breaks the evidence chain inside Observe. Runs before the handlers
+        // below so the phase the UI paints is the one this reading produced.
+        if (_calibrationSession.Active)
+        {
+            _calibrationSession.Observe(reading.Percent, reading.State, reading.PowerOnline);
+        }
+
+        OnCalibrationTelemetry(reading);
 
         // Only the projections that read the live value; never a blanket raise.
         RaisePropertyChanged(nameof(PercentText));
@@ -75,6 +106,7 @@ public sealed class MainViewModel : ObservableObject
         RaisePropertyChanged(nameof(HasBattery));
         RaisePropertyChanged(nameof(ShowContent));
         RaisePropertyChanged(nameof(TrayTooltip));
+        RaiseCalibrationProperties();
 
         // The pages paint imperatively from UpdateValues(), so a property-name
         // raise alone would leave the live percent and rate frozen on screen.
@@ -291,12 +323,22 @@ public sealed class MainViewModel : ObservableObject
     public bool LimitDisplayValue => _pendingLimitTarget ?? _snapshot?.LimitOn ?? false;
 
     public bool LimitToggleEnabled =>
-        !IsLimitPending && _snapshot?.Supported == true && _snapshot?.LimitOn is not null;
+        !IsLimitPending && !IsCalibrationActive &&
+        _snapshot?.Supported == true && _snapshot?.LimitOn is not null;
 
     public string LimitStateText
     {
         get
         {
+            // Calibration owns the firmware limit while it runs; whatever the
+            // last confirmed value was, it is not in force right now.
+            if (IsCalibrationActive)
+            {
+                return _snapshot?.LimitOn is bool heldValue
+                    ? $"Calibration is running. The {(heldValue ? "80% limit" : "charge-to-100% setting")} is paused; the battery charges to 100% until it stops."
+                    : "Calibration is running. The charge limit is paused until it stops.";
+            }
+
             if (_pendingLimitTarget is bool target)
             {
                 return target ? "Turning the limit on\u2026" : "Turning the limit off\u2026";
@@ -536,6 +578,13 @@ public sealed class MainViewModel : ObservableObject
                 return "Battery Charge Limit";
             }
 
+            // While calibrating, the phase is the interesting fact. Never a
+            // completion claim: "calibrating" is all that is known.
+            if (IsCalibrationActive)
+            {
+                return $"{percent?.ToString() ?? UnknownValue}% \u00B7 calibrating ({CalibrationPhaseLabel.ToLowerInvariant()})";
+            }
+
             var limit = _snapshot?.LimitOn switch
             {
                 true => "limit on",
@@ -544,6 +593,382 @@ public sealed class MainViewModel : ObservableObject
             };
 
             return $"{percent?.ToString() ?? UnknownValue}% \u00B7 {StateText.ToLowerInvariant()} \u00B7 {limit}";
+        }
+    }
+
+    // ---- Calibration -------------------------------------------------------
+
+    private CalibrationInfo? Calibration => _snapshot?.Calibration;
+
+    // On == true only. A missing or unreadable calibration object is unknown,
+    // never off, so nothing here lets null read as "not running".
+    public bool IsCalibrationSupported => Calibration?.Supported == true;
+
+    public bool IsCalibrationActive => Calibration?.On == true;
+
+    public bool ShowCalibrationCard => IsCalibrationSupported;
+
+    public bool IsCalibrationPending => _calibrationPending;
+
+    public bool CanStartCalibration =>
+        IsCalibrationSupported && !IsCalibrationActive && !_calibrationPending &&
+        (Live?.Present == true || _snapshot?.Battery?.Present == true) &&
+        MergedPowerOnline == true;
+
+    public string CalibrationPercentText => MergedPercent?.ToString() ?? UnknownValue;
+
+    public string CalibrationStateText => MergedState switch
+    {
+        BatteryState.Charging => "Charging",
+        BatteryState.Discharging => "Discharging",
+        BatteryState.NotCharging => "Holding / idle",
+        _ => "State unknown"
+    };
+
+    public int CalibrationPhaseStep => _calibrationSession.CurrentPhase switch
+    {
+        CalibrationSession.Phase.ChargingToFull => 1,
+        CalibrationSession.Phase.Discharging => 2,
+        CalibrationSession.Phase.Recharging => 3,
+        CalibrationSession.Phase.FullAfterDischarge => 4,
+        _ => 0
+    };
+
+    public string CalibrationPhaseLabel => _calibrationSession.CurrentPhase switch
+    {
+        CalibrationSession.Phase.ChargingToFull => "Charging to full",
+        CalibrationSession.Phase.Discharging => "Discharging",
+        CalibrationSession.Phase.Recharging => "Recharging",
+        CalibrationSession.Phase.FullAfterDischarge => "Full after discharge",
+        _ => "Watching"
+    };
+
+    // Only claimed when this session started the cycle; an external start has
+    // an unobserved charge phase, so no full-cycle claim is ever honest there.
+    public bool CalibrationFullAfterDischarge => _calibrationSession.CanClaimFullCycle;
+
+    public string? CalibrationNote =>
+        IsCalibrationActive && _calibrationSession.Active && !_calibrationSession.StartedLocally
+            ? "Started outside this app session. The app will keep it alive but cannot verify a full cycle."
+            : null;
+
+    public string? CalibrationWarningText
+    {
+        get => _calibrationWarningText;
+        private set
+        {
+            if (SetProperty(ref _calibrationWarningText, value))
+            {
+                RaisePropertyChanged(nameof(HasCalibrationWarning));
+            }
+        }
+    }
+
+    public bool HasCalibrationWarning => _calibrationWarningText is not null;
+
+    public bool CalibrationWarningIsError
+    {
+        get => _calibrationWarningIsError;
+        private set => SetProperty(ref _calibrationWarningIsError, value);
+    }
+
+    public string CalibrationStopLabel =>
+        _calibrationPending && _calibrationPendingIsStop ? "Stopping\u2026" : "Stop calibration";
+
+    // The card can always be dismissed (it is a view surface); start/stop
+    // availability is CanStartCalibration's job.
+    public void DismissCalibrationMessage() => CalibrationWarningText = null;
+
+    public string CalibrationSavedLimitNote =>
+        $"Saved limit: {SavedLimitText}. The limit stays paused while calibration runs; it is restored when calibration stops.";
+
+    private void RaiseCalibrationProperties()
+    {
+        RaisePropertyChanged(nameof(IsCalibrationSupported));
+        RaisePropertyChanged(nameof(IsCalibrationActive));
+        RaisePropertyChanged(nameof(ShowCalibrationCard));
+        RaisePropertyChanged(nameof(IsCalibrationPending));
+        RaisePropertyChanged(nameof(CanStartCalibration));
+        RaisePropertyChanged(nameof(CalibrationPercentText));
+        RaisePropertyChanged(nameof(CalibrationStateText));
+        RaisePropertyChanged(nameof(CalibrationPhaseStep));
+        RaisePropertyChanged(nameof(CalibrationPhaseLabel));
+        RaisePropertyChanged(nameof(CalibrationNote));
+        RaisePropertyChanged(nameof(CalibrationFullAfterDischarge));
+        RaisePropertyChanged(nameof(CalibrationSavedLimitNote));
+        RaisePropertyChanged(nameof(CalibrationStopLabel));
+        RaisePropertyChanged(nameof(TrayTooltip));
+    }
+
+    private async void OnCalibrationTelemetry(BatteryReading reading)
+    {
+        try
+        {
+            if (reading.PowerOnline == false)
+            {
+                _powerRequest.Release();
+                _acOffStreak++;
+            }
+            else if (reading.PowerOnline == true)
+            {
+                _acOffStreak = 0;
+                _acStopFired = false;
+                if (IsCalibrationActive && !_calibrationPending)
+                {
+                    _powerRequest.Acquire();
+                }
+            }
+            else
+            {
+                // Unknown AC state: release, never write, never count.
+                _powerRequest.Release();
+            }
+
+            if (IsCalibrationActive && !_calibrationStopInFlight &&
+                reading.PowerOnline == false && _acOffStreak >= 2 && !_acStopFired)
+            {
+                // One stop attempt per AC-loss cycle; the next AC-true resets it.
+                _acStopFired = true;
+                await StopCalibrationAsync("The power adapter was disconnected.");
+            }
+        }
+        catch
+        {
+            // A telemetry handler must never take the app down.
+        }
+    }
+
+    private async void OnResumed(object? sender, EventArgs eventArgs)
+    {
+        // Resumed can fire twice (OS event + fallback); everything below is
+        // idempotent, so a double raise reconciles the same state twice.
+        try
+        {
+            if (_calibrationSession.Active)
+            {
+                _calibrationSession.ResetEvidence();
+            }
+
+            Telemetry.Refresh();
+
+            if (IsCalibrationActive && !_calibrationPending && MergedPowerOnline == true)
+            {
+                _powerRequest.Acquire();
+            }
+
+            await RefreshAsync();
+        }
+        catch
+        {
+        }
+    }
+
+    public async Task RequestCalibrationStartAsync()
+    {
+        if (!CanStartCalibration)
+        {
+            return;
+        }
+
+        _calibrationPending = true;
+        _calibrationPendingIsStop = false;
+        CalibrationWarningText = null;
+        RaiseCalibrationProperties();
+
+        // Acquire before the command: if the machine can be kept awake, the
+        // cycle should start; if it cannot, nothing was sent.
+        if (!_powerRequest.Acquire())
+        {
+            _calibrationPending = false;
+            CalibrationWarningIsError = true;
+            CalibrationWarningText =
+                "Windows refused the keep-awake request, so calibration was not started. Try again.";
+            RaiseCalibrationProperties();
+            return;
+        }
+
+        try
+        {
+            await _client.SendCommandAsync("calibration:on", _shutdownTokenSource.Token);
+            var snapshot = await _client.GetSnapshotAsync(_shutdownTokenSource.Token);
+            ApplySnapshot(snapshot, persist: true);
+
+            if (snapshot.Calibration?.On == true)
+            {
+                // Begin before the next telemetry tick reads anything, so the
+                // session owns this cycle as locally started from the start.
+                _calibrationSession.Begin(startedLocally: true);
+                CalibrationWarningText = null;
+                StartCalibrationTimer();
+            }
+            else
+            {
+                // Worker did not confirm. Release, and say so honestly.
+                _powerRequest.Release();
+                CalibrationWarningIsError = false;
+                CalibrationWarningText =
+                    "The start command was sent, but the worker did not confirm calibration is on.";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            _powerRequest.Release();
+        }
+        catch (BattCtlException exception) when (exception.Error == BattCtlError.CalibrationRefused)
+        {
+            _powerRequest.Release();
+            CalibrationWarningIsError = false;
+            CalibrationWarningText = exception.Message;
+        }
+        catch (BattCtlException exception)
+        {
+            _powerRequest.Release();
+            CalibrationWarningIsError = true;
+            CalibrationWarningText = $"Calibration could not be started: {exception.Message}";
+        }
+        catch (Exception exception)
+        {
+            _powerRequest.Release();
+            CalibrationWarningIsError = true;
+            CalibrationWarningText = $"Unexpected error: {exception.Message}";
+        }
+        finally
+        {
+            _calibrationPending = false;
+            RaiseCalibrationProperties();
+        }
+    }
+
+    public async Task<bool> StopCalibrationAsync(string? reason = null)
+    {
+        if (!IsCalibrationActive || _calibrationStopInFlight)
+        {
+            // Nothing to stop: calibration confirmed off is the "true" contract.
+            return !IsCalibrationActive;
+        }
+
+        _calibrationStopInFlight = true;
+        _calibrationPending = true;
+        _calibrationPendingIsStop = true;
+        RaiseCalibrationProperties();
+
+        try
+        {
+            if (reason is not null)
+            {
+                CalibrationWarningIsError = false;
+                CalibrationWarningText = reason;
+            }
+
+            try
+            {
+                await _client.SendCommandAsync("calibration:off", _shutdownTokenSource.Token);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (BattCtlException)
+            {
+                // Fall through: the fresh snapshot below decides, never the
+                // command result alone.
+            }
+
+            var snapshot = await ReadSnapshotQuietly();
+            if (snapshot is not null)
+            {
+                ApplySnapshot(snapshot, persist: true);
+            }
+
+            if (snapshot?.Calibration?.On == true)
+            {
+                // Still on. Keep the request while AC holds; the user decides.
+                if (MergedPowerOnline == true)
+                {
+                    _powerRequest.Acquire();
+                }
+
+                CalibrationWarningIsError = true;
+                CalibrationWarningText =
+                    "Calibration is still on. Stop it again or run battctl calibration:off.";
+                return false;
+            }
+
+            // Confirmed off (or unreadable, which must never be asserted on):
+            // release and end the session.
+            _powerRequest.Release();
+            _calibrationSession.End();
+            StopCalibrationTimer();
+            _acOffStreak = 0;
+
+            if (snapshot is null)
+            {
+                CalibrationWarningIsError = true;
+                CalibrationWarningText =
+                    "Calibration stop was sent, but the worker state could not be read. Check the Health page.";
+                return true;
+            }
+
+            if (snapshot.Desired != snapshot.LimitOn)
+            {
+                // The worker reports the saved limit was not restored. Keep the
+                // warning visible; re-apply is the Settings page's job.
+                CalibrationWarningIsError = true;
+                CalibrationWarningText =
+                    "Calibration is off, but the saved charge limit was not restored. Re-apply it from Settings.";
+            }
+            else if (reason is not null)
+            {
+                // The reason stays visible as a plain note; not an error.
+                CalibrationWarningIsError = false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            _calibrationStopInFlight = false;
+            _calibrationPending = false;
+            RaiseCalibrationProperties();
+        }
+    }
+
+    // One quiet read for decision points: never throws, never writes a banner.
+    private async Task<Snapshot?> ReadSnapshotQuietly()
+    {
+        try
+        {
+            return await _client.GetSnapshotAsync(_shutdownTokenSource.Token);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void StartCalibrationTimer()
+    {
+        if (_calibrationTimer is not null)
+        {
+            if (!_calibrationTimer.IsRunning)
+            {
+                _calibrationTimer.Start();
+            }
+
+            return;
+        }
+
+        _calibrationTimer = _dispatcher.CreateTimer();
+        _calibrationTimer.Interval = TimeSpan.FromSeconds(60);
+        _calibrationTimer.IsRepeating = true;
+        _calibrationTimer.Tick += async (_, _) => await RefreshAsync();
+        _calibrationTimer.Start();
+    }
+
+    private void StopCalibrationTimer()
+    {
+        if (_calibrationTimer is { IsRunning: true })
+        {
+            _calibrationTimer.Stop();
         }
     }
 
@@ -602,6 +1027,14 @@ public sealed class MainViewModel : ObservableObject
     // Optimistic toggle: the switch has already moved when this is called.
     public async Task RequestLimitChangeAsync(bool target)
     {
+        // Calibration owns the limit; the worker's exit 6 is the backstop.
+        if (IsCalibrationActive)
+        {
+            LimitMessageIsError = false;
+            LimitMessage = "Battery calibration is running. Stop it before changing the charge limit.";
+            return;
+        }
+
         // Programmatic sync from the binding lands here too; ignore echoes and
         // anything that arrives while a round trip is in flight.
         if (_pendingLimitTarget is not null || target == _snapshot?.LimitOn)
@@ -648,6 +1081,13 @@ public sealed class MainViewModel : ObservableObject
 
     public async Task ToggleLimitFromTrayAsync()
     {
+        if (IsCalibrationActive)
+        {
+            LimitMessageIsError = false;
+            LimitMessage = "Battery calibration is running. Stop it before changing the charge limit.";
+            return;
+        }
+
         if (_pendingLimitTarget is not null || _snapshot?.Supported != true || _snapshot.LimitOn is null)
         {
             return;
@@ -660,6 +1100,13 @@ public sealed class MainViewModel : ObservableObject
     // on/off/toggle/status, so re-apply sends the desired state explicitly.
     public async Task ReapplySavedLimitAsync()
     {
+        if (IsCalibrationActive)
+        {
+            ReapplySucceeded = false;
+            ReapplyMessage = "Battery calibration is running. Stop it before re-applying the limit.";
+            return;
+        }
+
         if (_snapshot?.Desired is not bool desired || ReapplyPending)
         {
             return;
@@ -707,15 +1154,48 @@ public sealed class MainViewModel : ObservableObject
 
     private void ApplySnapshot(Snapshot snapshot, bool persist, DateTime? asOf = null)
     {
+        var wasActive = IsCalibrationActive;
         Snapshot = snapshot;
         if (persist)
         {
             _cache.Save(snapshot);
         }
 
+        // A launch or a cached snapshot that already shows calibration on:
+        // begin an external session (no full-cycle claim), show the card, and
+        // hold the wake request while AC is confirmed. Never auto-start.
+        if (IsCalibrationActive && !_calibrationSession.Active)
+        {
+            _calibrationSession.Begin(startedLocally: false);
+            StartCalibrationTimer();
+            if (MergedPowerOnline == true)
+            {
+                _powerRequest.Acquire();
+            }
+        }
+        else if (!IsCalibrationActive && _calibrationSession.Active &&
+                 snapshot.Calibration is not null && snapshot.Calibration.On == false)
+        {
+            // The worker itself reports the cycle ended (CLI, firmware timeout);
+            // reconcile the session without a Stop round trip.
+            _powerRequest.Release();
+            _calibrationSession.End();
+            StopCalibrationTimer();
+            _acOffStreak = 0;
+        }
+
+        if (IsCalibrationActive != wasActive)
+        {
+            CalibrationActiveChanged?.Invoke(IsCalibrationActive);
+        }
+
         ValuesUpdated?.Invoke();
         RaiseAllPropertiesChanged();
     }
+
+    // Raised when the calibration active state flips; the window listens to
+    // re-evaluate sampling, the app to update the tray menu.
+    public event Action<bool>? CalibrationActiveChanged;
 
     // Pages use this to cross-fade value text that actually changed.
     public event Action? ValuesUpdated;
@@ -741,6 +1221,9 @@ public sealed class MainViewModel : ObservableObject
             // The deployed worker predates the snapshot command; say so plainly.
             BattCtlError.BadRequest when exception.Message.Contains("malformed", StringComparison.OrdinalIgnoreCase) =>
                 "The installed BattCtl worker is outdated and does not know the snapshot command. Re-run the installer to update it.",
+            // A refused calibration start (no battery, no charger, a cycle
+            // already running) speaks in the worker's own words.
+            BattCtlError.CalibrationRefused => exception.Message,
             _ => exception.Message
         };
     }

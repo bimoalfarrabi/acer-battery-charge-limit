@@ -123,6 +123,10 @@ public class UpdateService : ObservableObject
         private set => SetProperty(ref _lastChecked, value);
     }
 
+    // App sets this after the view model exists; null (never set) reads as
+    // inactive so early calls are not blocked by accident.
+    public Func<bool>? CalibrationActiveProvider { get; set; }
+
     public bool AutoCheckEnabled
     {
         get => _autoCheckEnabled;
@@ -372,6 +376,16 @@ public class UpdateService : ObservableObject
 
     public async Task InstallAsync()
     {
+        // Hard guard: a firmware calibration must never run while the installer
+        // replaces files and the process quits. Check and download stay free.
+        if (CalibrationActiveProvider?.Invoke() == true)
+        {
+            State = UpdateState.Ready;
+            Message = "Stop battery calibration before installing an update.";
+            MessageIsError = true;
+            return;
+        }
+
         if (!CanInstall || _downloadedInstallerPath is null)
         {
             return;

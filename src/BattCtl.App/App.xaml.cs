@@ -1,6 +1,7 @@
 using BattCtl.App.Services;
 using BattCtl.App.ViewModels;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.AppLifecycle;
 using Windows.UI.ViewManagement;
 
@@ -57,9 +58,12 @@ public partial class App : Application
             _tray.Initialize();
             // Tray events fire on the tray message-loop thread; hop to the UI thread.
             _tray.ShowRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(ShowMainWindow);
-            _tray.QuitRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(Quit);
+            _tray.QuitRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(() => _ = QuitAsync());
             _tray.ToggleRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(
                 async () => await ViewModel.ToggleLimitFromTrayAsync());
+            _tray.CalibrationOpenRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(ShowCalibration);
+            _tray.CalibrationStopRequested += () => MainWindow?.DispatcherQueue.TryEnqueue(
+                async () => await ViewModel.StopCalibrationAsync("Stopped from the tray."));
         }
         catch (Exception exception)
         {
@@ -75,9 +79,20 @@ public partial class App : Application
                 {
                     _tray.SetTooltip(ViewModel.TrayTooltip);
                 }
+
+                if (eventArgs.PropertyName is "" or nameof(MainViewModel.IsCalibrationActive))
+                {
+                    _tray.SetCalibrationActive(ViewModel.IsCalibrationActive);
+                    _tray.SetLimitEnabled(ViewModel.LimitToggleEnabled);
+                }
             };
             _tray.SetTooltip(ViewModel.TrayTooltip);
+            _tray.SetCalibrationActive(ViewModel.IsCalibrationActive);
+            _tray.SetLimitEnabled(ViewModel.LimitToggleEnabled);
         }
+
+        // Update install must never run while a firmware calibration is on.
+        UpdateService.CalibrationActiveProvider = () => ViewModel.IsCalibrationActive;
 
         // A second launch (or the single-instance redirect in Program) shows the
         // window; Program's own handler only calls Activate(), which cannot
@@ -106,11 +121,112 @@ public partial class App : Application
         MainWindow.Activate();
     }
 
+    public void ShowCalibration()
+    {
+        ShowMainWindow();
+        MainWindow?.NavigateTo(typeof(Views.HealthPage));
+    }
+
+    private bool _quitDialogOpen;
+
+    public async Task QuitAsync()
+    {
+        // Double-invocation guard: a second tray Quit while the dialog is up
+        // must not stack a second dialog over the first.
+        if (_quitDialogOpen)
+        {
+            return;
+        }
+
+        if (!ViewModel.IsCalibrationActive)
+        {
+            Quit();
+            return;
+        }
+
+        _quitDialogOpen = true;
+        try
+        {
+            var window = MainWindow;
+            if (window?.Content?.XamlRoot is not { } xamlRoot)
+            {
+                // No window to ask in: leave everything running rather than
+                // killing a live calibration silently.
+                ShowMainWindow();
+                return;
+            }
+
+            ShowMainWindow();
+            var dialog = new ContentDialog
+            {
+                XamlRoot = xamlRoot,
+                Title = "Battery calibration is running",
+                Content = "Calibration is still running. Quitting with it on leaves the cycle to the firmware; the app will no longer keep the machine awake.",
+                PrimaryButtonText = "Stop calibration and quit",
+                SecondaryButtonText = "Leave calibration on and quit",
+                CloseButtonText = "Keep BattCtl running",
+                DefaultButton = ContentDialogButton.Primary,
+            };
+
+            var result = await dialog.ShowAsync();
+            switch (result)
+            {
+                case ContentDialogResult.Primary:
+                    var stopped = await ViewModel.StopCalibrationAsync();
+                    // StopCalibrationAsync decides from a fresh snapshot; only a
+                    // fresh "still on" keeps the app alive.
+                    if (ViewModel.IsCalibrationActive)
+                    {
+                        var error = new ContentDialog
+                        {
+                            XamlRoot = xamlRoot,
+                            Title = "Calibration is still on",
+                            Content = "The stop command was sent, but the firmware still reports calibration as on. BattCtl stays running so it can keep the machine awake.",
+                            CloseButtonText = "OK",
+                        };
+                        await error.ShowAsync();
+                        return;
+                    }
+
+                    if (stopped && ViewModel.Snapshot is { } snapshot &&
+                        snapshot.Desired != snapshot.LimitOn)
+                    {
+                        var followUp = new ContentDialog
+                        {
+                            XamlRoot = xamlRoot,
+                            Title = "Saved limit was not restored",
+                            Content = "Calibration stopped, but the saved charge limit was not restored. Quit anyway, or keep BattCtl running to fix it from Settings?",
+                            PrimaryButtonText = "Quit anyway",
+                            SecondaryButtonText = "Keep running",
+                            DefaultButton = ContentDialogButton.Secondary,
+                        };
+                        if (await followUp.ShowAsync() == ContentDialogResult.Secondary)
+                        {
+                            return;
+                        }
+                    }
+
+                    Quit();
+                    break;
+
+                case ContentDialogResult.Secondary:
+                    // Firmware keeps calibrating; the idle-sleep prevention ends
+                    // with the process.
+                    Quit();
+                    break;
+            }
+        }
+        finally
+        {
+            _quitDialogOpen = false;
+        }
+    }
+
     public void Quit()
     {
         // Unsubscribes OS events and stops the telemetry timer; the window's
         // Closed handler only hides the window, so this is the one teardown path.
-        // Dispose also cancels the shutdown token.
+        // Dispose also cancels the shutdown token and releases the power request.
         ViewModel.Dispose();
         History.Dispose();
         _tray?.Dispose();

@@ -89,6 +89,13 @@ public sealed partial class MainWindow : Window
         SelectInitialPage();
         ContentFrame.Navigate(_initialPage);
         UpdateSampling();
+
+        // Calibration flips the sampling rule (1 Hz even when hidden); any
+        // active-state change re-evaluates.
+        if (App.ViewModel is not null)
+        {
+            App.ViewModel.CalibrationActiveChanged += _ => UpdateSampling();
+        }
     }
 
     private readonly System.Type _initialPage = GetInitialPage();
@@ -142,9 +149,17 @@ public sealed partial class MainWindow : Window
     };
 
     // Telemetry samples only while the window is visible, not minimized, and a
-    // battery page is on screen. Settings needs no sampling.
+    // battery page is on screen — except while calibration is active, where the
+    // 1 Hz feed drives the phase inference and AC-loss detection no matter how
+    // the window is. Settings needs no sampling otherwise.
     private void UpdateSampling()
     {
+        if (App.ViewModel?.IsCalibrationActive == true)
+        {
+            App.ViewModel.Telemetry.SetSampling(true);
+            return;
+        }
+
         var minimized = _appWindow.Presenter is OverlappedPresenter presenter
             && presenter.State == OverlappedPresenterState.Minimized;
 
