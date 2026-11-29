@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using BattCtl.App.Services;
 using Microsoft.UI.Dispatching;
@@ -1760,8 +1759,14 @@ public sealed class MainViewModel : ObservableObject
 
             // The worker still owns the restore write, but nudging its
             // idempotent calibration:off lets a limit left unrestored by an
-            // external end converge without waiting for the user.
-            _ = TriggerExternalRestoreAsync();
+            // external end converge without waiting for the user. Only a
+            // snapshot that actually shows a wrong or unverified limit
+            // triggers the nudge; a matching limit needs neither the write
+            // nor the failure path it can open.
+            if (IsRestoreMismatch(snapshot) || IsRestoreUnverified(snapshot))
+            {
+                _ = TriggerExternalRestoreAsync();
+            }
         }
 
         // A restore warning must not outlive the state that set it: the 60s
@@ -1814,20 +1819,38 @@ public sealed class MainViewModel : ObservableObject
         {
             // Shutdown or a superseding stop: nothing to report.
         }
-        catch (BattCtlException exception)
-        {
-            MarkExternalRestoreFailed();
-            Debug.WriteLine($"External limit restore failed: {exception.Message}");
-        }
         catch (Exception exception)
         {
-            MarkExternalRestoreFailed();
-            Debug.WriteLine($"Unexpected external limit restore failure: {exception}");
+            // The send or the follow-up read failed, but the write may still
+            // have landed. Log the cause, then re-read and apply a fresh
+            // snapshot so the ordinary classification decides: only a still
+            // wrong or unverified limit marks the restore failed.
+            App.LogFatal(nameof(TriggerExternalRestoreAsync), exception);
+            await RecheckExternalRestoreAsync();
         }
         finally
         {
             _externalRestoreInFlight = false;
         }
+    }
+
+    // A failed calibration:off is not yet a failed restore: the worker may
+    // have applied the limit anyway. Read a fresh snapshot and apply it so
+    // the ordinary classification runs; only a missing read or a snapshot
+    // that still shows a wrong or unverified limit marks the restore failed.
+    private async Task RecheckExternalRestoreAsync()
+    {
+        var fresh = await ReadSnapshotQuietly();
+        if (fresh is not null)
+        {
+            ApplySnapshot(fresh, persist: true);
+            if (!IsRestoreMismatch(fresh) && !IsRestoreUnverified(fresh))
+            {
+                return;
+            }
+        }
+
+        MarkExternalRestoreFailed();
     }
 
     // The automatic restore could not be completed; keep a clear warning on

@@ -157,7 +157,9 @@ recharging) with no ETA, completion, or capacity claims; the Dashboard shows
 the paused limit; the tray gains Open/Stop entries; live sampling runs at 1 Hz
 even while the window is hidden; a `SystemRequired` power request prevents idle
 sleep while calibration is active on AC; calibration auto-stops after two
-consecutive off-AC readings; quit shows a calibration-aware dialog; and the
+consecutive off-AC readings, but only once a fresh worker snapshot also
+confirms `powerOnline == false` before the stop is sent; quit shows a
+calibration-aware dialog; and the
 in-app updater refuses hard while calibration is active.
 
 ### Verified telemetry sources (2026-10-30, Acer Nitro AN515-57, AP18E8M)
