@@ -828,8 +828,14 @@ public sealed class MainViewModel : ObservableObject
         _calibrationPending && _calibrationPendingIsStop ? "Stopping\u2026" : "Stop calibration";
 
     // The card can always be dismissed (it is a view surface); start/stop
-    // availability is CanStartCalibration's job.
-    public void DismissCalibrationMessage() => CalibrationWarningText = null;
+    // availability is CanStartCalibration's job. Dismissing a restore warning
+    // also drops its flag, or the next snapshot would immediately re-show it.
+    public void DismissCalibrationMessage()
+    {
+        ClearRestoreWarning();
+        _acVerifyWarningActive = false;
+        CalibrationWarningText = null;
+    }
 
     public string CalibrationSavedLimitNote =>
         $"Saved limit: {SavedLimitText}. The limit stays paused while calibration runs; it is restored when calibration stops.";
