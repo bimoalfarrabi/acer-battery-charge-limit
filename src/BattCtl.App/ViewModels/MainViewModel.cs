@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using BattCtl.App.Services;
 using Microsoft.UI.Dispatching;
@@ -64,6 +65,15 @@ public sealed class MainViewModel : ObservableObject
     // The stop round trip in flight; a second caller awaits it instead of
     // starting a duplicate calibration:off or claiming "still on".
     private Task<bool>? _stopTask;
+
+    // App-initiated calibration:off after a cycle ended outside the app
+    // (CLI stop, firmware timeout, a resume restore the app missed).
+    // One at a time; never stacked behind BattCtlResume or a parallel stop.
+    private bool _externalRestoreInFlight;
+
+    // Set when RefreshAsync is called while another refresh is in flight;
+    // consumed once in finally so the queued refresh runs exactly once.
+    private bool _refreshQueued;
 
     // Consecutive confirmed PowerOnline==false *reading events* (deduplicated
     // by the monitor), not timer ticks; two unplugs in a burst of events still
@@ -1474,7 +1484,20 @@ public sealed class MainViewModel : ObservableObject
 
     public async Task RefreshAsync()
     {
-        if (_refreshInFlight || _shutdownTokenSource.IsCancellationRequested)
+        if (_refreshInFlight)
+        {
+            // One queued follow-up so a refresh that arrived mid-refresh
+            // (a resume refresh behind a pre-sleep request) is not dropped.
+            // The queued run consumes the flag and never reschedules itself.
+            if (!_shutdownTokenSource.IsCancellationRequested)
+            {
+                _refreshQueued = true;
+            }
+
+            return;
+        }
+
+        if (_shutdownTokenSource.IsCancellationRequested)
         {
             return;
         }
@@ -1507,6 +1530,13 @@ public sealed class MainViewModel : ObservableObject
         {
             _refreshInFlight = false;
             RaiseAllPropertiesChanged();
+
+            var runQueued = _refreshQueued && !_shutdownTokenSource.IsCancellationRequested;
+            _refreshQueued = false;
+            if (runQueued)
+            {
+                _ = RefreshAsync();
+            }
         }
     }
 
@@ -1721,6 +1751,23 @@ public sealed class MainViewModel : ObservableObject
             _acOffStreak = 0;
 
             ReportRestoreState(snapshot, null);
+
+            // The worker still owns the restore write, but nudging its
+            // idempotent calibration:off lets a limit left unrestored by an
+            // external end converge without waiting for the user.
+            _ = TriggerExternalRestoreAsync();
+        }
+
+        // A restore warning must not outlive the state that set it: the 60s
+        // calibration timer stops with the session, so ordinary polls are the
+        // only later snapshots. While the cycle is confirmed off and not
+        // engaged, re-classify the saved limit: a now-restored limit clears
+        // the warning, a still-mismatched one keeps it. Gated on an existing
+        // restore warning so unrelated warnings are never cleared here.
+        if (_calibrationRestoreWarning && !CalibrationEngaged &&
+            snapshot.Calibration?.On == false)
+        {
+            ReportRestoreState(snapshot, null);
         }
 
         if (IsCalibrationActive != wasActive || _calibrationStartUnverified != wasUnverified)
@@ -1738,6 +1785,54 @@ public sealed class MainViewModel : ObservableObject
 
         ValuesUpdated?.Invoke();
         RaiseAllPropertiesChanged();
+    }
+
+    // Converge the saved limit after a cycle ended outside the app: send the
+    // worker's idempotent calibration:off, then read and apply a fresh
+    // snapshot. Fire-and-forget and guarded, never waiting on BattCtlResume.
+    private async Task TriggerExternalRestoreAsync()
+    {
+        if (_externalRestoreInFlight || _shutdownTokenSource.IsCancellationRequested)
+        {
+            return;
+        }
+
+        _externalRestoreInFlight = true;
+        try
+        {
+            await _client.SendCommandAsync("calibration:off", _shutdownTokenSource.Token);
+            var snapshot = await _client.GetSnapshotAsync(_shutdownTokenSource.Token);
+            ApplySnapshot(snapshot, persist: true);
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown or a superseding stop: nothing to report.
+        }
+        catch (BattCtlException exception)
+        {
+            MarkExternalRestoreFailed();
+            Debug.WriteLine($"External limit restore failed: {exception.Message}");
+        }
+        catch (Exception exception)
+        {
+            MarkExternalRestoreFailed();
+            Debug.WriteLine($"Unexpected external limit restore failure: {exception}");
+        }
+        finally
+        {
+            _externalRestoreInFlight = false;
+        }
+    }
+
+    // The automatic restore could not be completed; keep a clear warning on
+    // the card. A later snapshot confirming a matching limit clears it again.
+    private void MarkExternalRestoreFailed()
+    {
+        _calibrationRestoreWarning = true;
+        CalibrationWarningIsError = true;
+        CalibrationWarningText =
+            "Calibration is off, but the saved charge limit could not be restored. Re-apply it from Settings.";
+        RaisePropertyChanged(nameof(HasCalibrationRestoreWarning));
     }
 
     // Raised when the calibration active state flips; the window listens to

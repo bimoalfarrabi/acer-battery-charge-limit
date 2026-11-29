@@ -383,6 +383,10 @@ Rules and safety behavior:
   restores a valid saved limit from `desired.txt`, and verifies both bits. If
   the limit restore only partially verifies, the command still succeeds (exit
   `0`) with a WARNING so Retry can finish it.
+- When a snapshot shows the cycle ended outside the app (a CLI stop, a
+  firmware timeout, or a resume), the app may itself send the idempotent
+  `calibration:off` so a limit left unrestored converges. The worker still
+  owns the restore write.
 
 ## Supported models
 

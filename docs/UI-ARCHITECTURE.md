@@ -146,6 +146,10 @@ apps tolerate its absence.
   restore a valid `desired.txt`, verify both bits. It is idempotent so Retry
   recovers a partial health-restore failure; a partial limit restore exits `0`
   with a WARNING.
+- When a snapshot shows the cycle ended outside the app (CLI stop, firmware
+  timeout, or a resume), the app reconciles its session and may itself send
+  the idempotent `calibration:off` so a limit left unrestored converges. The
+  worker still owns the restore write; the app never writes the EC.
 
 App lifecycle while calibration runs: the Health card asks for an inline
 confirmation and then shows the inferred phase (charging / discharging /
