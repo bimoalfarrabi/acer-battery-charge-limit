@@ -153,12 +153,21 @@ apps tolerate its absence.
 
 App lifecycle while calibration runs: the Health card asks for an inline
 confirmation and then shows the inferred phase (charging / discharging /
-recharging) with no ETA, completion, or capacity claims; the Dashboard shows
+recharging) with no ETA, completion, or capacity claims; the confirmation
+also re-reads the active power plan's AC critical-battery action (read-only,
+`PowerPolicy` + `PowerGetActiveScheme`/`PowerReadACValueIndex`) and shows a
+warning when it is not "Do nothing" — Windows would otherwise hibernate or
+shut down at the critical battery level even on AC, interrupting the
+discharge before the recharge; the Dashboard shows
 the paused limit; the tray gains Open/Stop entries; live sampling runs at 1 Hz
 even while the window is hidden; a `SystemRequired` power request prevents idle
 sleep while calibration is active on AC; calibration auto-stops after two
 consecutive off-AC readings, but only once a fresh worker snapshot also
-confirms `powerOnline == false` before the stop is sent; quit shows a
+confirms `powerOnline == false` before the stop is sent; when the cycle ends
+outside the app while it was observed discharging but never reached a claimable
+full cycle, the card shows the neutral note "Calibration ended before the
+recharge; the saved limit was restored." (a Windows hibernate at the critical
+battery level is the typical cause); quit shows a
 calibration-aware dialog; and the
 in-app updater refuses hard while calibration is active.
 

@@ -327,6 +327,10 @@ public sealed partial class HealthPage : Page
 
     private void PrepareCalibration_Click(object sender, RoutedEventArgs e)
     {
+        // Re-read the critical-battery policy so the warning reflects the
+        // plan's current setting at confirmation time. Read-only; the app
+        // never changes power policy.
+        ViewModel.RefreshCriticalBatteryPolicy();
         CalibrationConfirmPanel.Visibility = Visibility.Visible;
         PrepareCalibrationButton.Visibility = Visibility.Collapsed;
     }

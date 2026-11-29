@@ -109,6 +109,37 @@ public sealed class MainViewModel : ObservableObject
         Telemetry.ReadingChanged += OnTelemetryReading;
         Telemetry.Resumed += OnResumed;
         Telemetry.Start();
+        RefreshCriticalBatteryPolicy();
+    }
+
+    // Set when the active power plan's critical-battery action (AC) is not
+    // "Do nothing": Windows may hibernate or shut down at the critical level
+    // even on AC, cutting the discharge short before the recharge. Read-only
+    // check; the app never changes the policy itself.
+    public const string CriticalBatteryWarningConst =
+        "Windows may hibernate or shut down at its critical battery level, even while plugged in. " +
+        "That stops calibration before it recharges. Set Power Options > Battery > " +
+        "Critical battery action > Plugged in to \"Do nothing\" before starting, and change it back afterward.";
+
+    private bool _showCriticalBatteryWarning;
+
+    public bool ShowCriticalBatteryWarning => _showCriticalBatteryWarning;
+
+    public string CriticalBatteryWarningText => CriticalBatteryWarningConst;
+
+    // Re-read on startup and whenever the start confirmation opens. A failed
+    // read is non-fatal: the warning simply stays off.
+    public void RefreshCriticalBatteryPolicy()
+    {
+        var action = PowerPolicy.ReadAcCriticalBatteryAction();
+        var show = action is not null && action != 0;
+        if (_showCriticalBatteryWarning == show)
+        {
+            return;
+        }
+
+        _showCriticalBatteryWarning = show;
+        RaisePropertyChanged(nameof(ShowCriticalBatteryWarning));
     }
 
     public BatteryMonitor Telemetry { get; }
@@ -857,6 +888,7 @@ public sealed class MainViewModel : ObservableObject
         RaisePropertyChanged(nameof(CalibrationStopLabel));
         RaisePropertyChanged(nameof(TrayTooltip));
         RaisePropertyChanged(nameof(CalibrationEngaged));
+        RaisePropertyChanged(nameof(ShowCriticalBatteryWarning));
     }
 
     // Raised whenever the engaged state may have flipped (active, unverified,
@@ -1751,11 +1783,26 @@ public sealed class MainViewModel : ObservableObject
             // outside the app must not silently return to idle with the limit
             // missing or left at 100%.
             _powerRequest.Release();
+            // Read the discharge evidence before End(): a Windows hibernate at
+            // the critical battery level ends the cycle before the recharge,
+            // and the note below needs to know what was observed.
+            var sawDischarge = _calibrationSession.SawDischarge;
+            var canClaimFullCycle = _calibrationSession.CanClaimFullCycle;
             _calibrationSession.End();
             StopCalibrationTimer();
             _acOffStreak = 0;
 
             ReportRestoreState(snapshot, null);
+
+            // Interrupted before the recharge, with the saved limit verified
+            // restored: a neutral note, never an error and never a full-cycle
+            // claim. A real restore warning above is left untouched.
+            if (!_calibrationRestoreWarning && sawDischarge && !canClaimFullCycle)
+            {
+                CalibrationWarningIsError = false;
+                CalibrationWarningText =
+                    "Calibration ended before the recharge; the saved limit was restored.";
+            }
 
             // The worker still owns the restore write, but nudging its
             // idempotent calibration:off lets a limit left unrestored by an

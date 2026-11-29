@@ -362,6 +362,13 @@ claims completion, a capacity improvement, or a finish time.
 
 Rules and safety behavior:
 
+- **Critical battery action must be "Do nothing" while plugged in.** Windows
+  may hibernate or shut down at its critical battery level, even on AC, which
+  stops calibration before it recharges. Set Power Options > Battery >
+  Critical battery action > Plugged in to "Do nothing" before starting, and
+  change it back afterward. The app reads this setting (read-only, via
+  `PowerGetActiveScheme`/`PowerReadACValueIndex`) and warns in the start
+  confirmation; it never changes power policy.
 - **Keep AC connected for the whole cycle.** The discharge runs with the
   charger plugged in; do not unplug, hibernate, or shut down near 0%.
 - **Sleep, shutdown, or closing the lid interrupts the cycle.** The app holds

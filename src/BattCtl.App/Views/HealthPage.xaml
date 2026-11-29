@@ -103,6 +103,11 @@
                                 Click="PrepareCalibration_Click" />
 
                         <StackPanel x:Name="CalibrationConfirmPanel" Spacing="8" Visibility="Collapsed">
+                            <InfoBar x:Name="CriticalBatteryWarningBar"
+                                     Severity="Warning"
+                                     IsClosable="False"
+                                     IsOpen="{x:Bind ViewModel.ShowCriticalBatteryWarning, Mode=OneWay}"
+                                     Message="{x:Bind ViewModel.CriticalBatteryWarningText, Mode=OneWay}" />
                             <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
                                        TextWrapping="Wrap"
                                        Text="The charger stays connected the whole time; unplugging it stops calibration automatically." />
