@@ -14,13 +14,13 @@ public static class PowerPolicy
     private static readonly Guid SubBattery = new("e73a048d-bf27-4f12-9731-8b2076e8891f");
     private static readonly Guid BatActionCrit = new("637ea02f-bbcb-4015-8e2c-a1c7b9c0b546");
 
+    // Both APIs return a WIN32_ERROR DWORD: 0 means success, nonzero is an
+    // error. Declaring them as BOOL would invert every result.
     [DllImport("powrprof.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PowerGetActiveScheme(IntPtr userRootPowerKey, out IntPtr activePolicyGuid);
+    private static extern uint PowerGetActiveScheme(IntPtr userRootPowerKey, out IntPtr activePolicyGuid);
 
     [DllImport("powrprof.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PowerReadACValueIndex(
+    private static extern uint PowerReadACValueIndex(
         IntPtr rootPowerKey,
         ref Guid schemeGuid,
         ref Guid subgroupGuid,
@@ -36,7 +36,7 @@ public static class PowerPolicy
     {
         try
         {
-            if (!PowerGetActiveScheme(IntPtr.Zero, out IntPtr schemeGuid) || schemeGuid == IntPtr.Zero)
+            if (PowerGetActiveScheme(IntPtr.Zero, out IntPtr schemeGuid) != 0 || schemeGuid == IntPtr.Zero)
             {
                 return null;
             }
@@ -46,10 +46,10 @@ public static class PowerPolicy
                 // The API returned a pointer to the scheme GUID; unmarshal it
                 // before PowerReadACValueIndex takes it by reference.
                 var scheme = Marshal.PtrToStructure<Guid>(schemeGuid);
-            var subgroup = SubBattery;
-            var setting = BatActionCrit;
-                if (!PowerReadACValueIndex(
-                        IntPtr.Zero, ref scheme, ref subgroup, ref setting, out uint value))
+                var subgroup = SubBattery;
+                var setting = BatActionCrit;
+                if (PowerReadACValueIndex(
+                        IntPtr.Zero, ref scheme, ref subgroup, ref setting, out uint value) != 0)
                 {
                     return null;
                 }
