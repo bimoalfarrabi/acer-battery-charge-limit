@@ -1,6 +1,6 @@
 # Battery calibration — implementation spec
 
-Status: implemented (v1); release pending one supervised real calibration cycle.
+Status: released as v1.5.0 after one supervised full cycle (2026-11-30).
 Target machine: Acer Nitro AN515-57, Windows 11, Acer Battery 1.4.0.
 Reference behavior: Acer Care Center Battery Calibration.
 
@@ -594,7 +594,7 @@ Files: `README.md`, `docs/UI-ARCHITECTURE.md`,
   install, and uninstall.
 - Bump `Directory.Build.props` to `1.5.0`.
 - Keep the spec status line accurate.
-- Release remains blocked until one supervised real cycle passes.
+- The release gate passed on 2026-11-30 with one supervised full cycle.
 
 ## Manual verification before release
 
@@ -615,6 +615,24 @@ One supervised real cycle (attended, AC connected, recovery commands ready):
 - Do not deliberately unplug, hibernate, or shut down near 0%.
 - If the cycle reaches 0% and powers off, leaves calibration stuck, or restores
   health mode during calibration, stop the release and investigate.
+
+## Acceptance result (2026-11-30)
+
+One clean supervised cycle on AC:
+
+- Charge to 100%, discharge 93% → 3% on AC, firmware turnaround at 3%, recharge
+  to 100% `NotCharging`.
+- The saved limit stayed ON (`limitSet: true`) throughout; no hibernate and no
+  unintended calibration stop.
+- `cycleCount` moved 46 → 47; the reported full-charge capacity moved
+  45738 → 46369 mWh.
+- The app showed the `FullAfterDischarge` message; the stop was confirmed; both
+  firmware bits were verified; the saved 80% limit was restored.
+- Windows critical-battery prerequisite: the AC critical-battery action was
+  temporarily set to "Do nothing" for the cycle and restored to Hibernate
+  afterward. The app never changes power policy.
+- The earlier sleep incident is covered by the external-end convergence fix:
+  the saved limit was restored and the stale warning cleared after resume.
 
 ## Non-goals (v1)
 
