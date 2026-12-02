@@ -193,6 +193,14 @@ public sealed partial class ServicesStartupPage : Page
             return;
         }
 
+        // A recycled container can raise Toggled while x:Bind pushes the read-back
+        // value. Only a real user action leaves the switch disagreeing with the
+        // row it is bound to; an echo must not start a write.
+        if (toggle.IsOn == row.IsOn)
+        {
+            return;
+        }
+
         var desired = toggle.IsOn;
 
         // High-risk disables open the inline confirmation and restore the
@@ -237,6 +245,13 @@ public sealed partial class ServicesStartupPage : Page
             return;
         }
 
+        // Recycled containers raise Toggled while x:Bind pushes the read-back
+        // value; an echo must not start a write for a neighbouring row.
+        if (toggle.IsOn == row.IsOn)
+        {
+            return;
+        }
+
         var desired = toggle.IsOn;
         row.IsPending = true;
         try
@@ -262,6 +277,13 @@ public sealed partial class ServicesStartupPage : Page
         }
 
         if (toggle.DataContext is not ServiceRow row)
+        {
+            return;
+        }
+
+        // Recycled containers raise Toggled while x:Bind pushes the read-back
+        // value; an echo must not open a confirmation for a neighbouring row.
+        if (toggle.IsOn == row.IsOn)
         {
             return;
         }

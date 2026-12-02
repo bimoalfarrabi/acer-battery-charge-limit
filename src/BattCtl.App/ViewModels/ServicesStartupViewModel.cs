@@ -499,11 +499,13 @@ public sealed class ServicesStartupViewModel : ObservableObject, IDisposable
         }
 
         Services.Clear();
+        // Order by name only. Sorting by start type would move a row the moment
+        // the user toggles it, so the row that slides into its place looks like
+        // the neighbour that changed.
         foreach (var info in source
             .Where(i => ShowMicrosoftServices
                 || (!i.IsMicrosoft && i.StartType is ServiceStartType.Automatic or ServiceStartType.Manual))
-            .OrderBy(i => i.StartType == ServiceStartType.Automatic ? 0 : 1)
-            .ThenBy(i => i.DisplayName, StringComparer.CurrentCultureIgnoreCase))
+            .OrderBy(i => i.DisplayName, StringComparer.CurrentCultureIgnoreCase))
         {
             Services.Add(new ServiceRow(info) { IsPending = IsPending(info.Name) });
         }
