@@ -9,6 +9,7 @@ public sealed class BattCtlClient
 {
     private const string MailboxPath = @"C:\ProgramData\battctl\mailbox";
     private const string TaskName = "BattCtl";
+    private const string RecoveryTaskName = "BattCtlRecovery";
 
     // Shared with the PowerShell CLI (battctl.ps1). The mailbox is a single
     // request/result slot and the task is registered with -MultipleInstances
@@ -64,7 +65,72 @@ public sealed class BattCtlClient
         return new BattCtlResult(result.ExitCode, string.Join(Environment.NewLine, result.PayloadLines));
     }
 
-    private async Task<WorkerResponse> ExecuteAsync(string command, CancellationToken cancellationToken, bool allowSnapshotDegraded)
+    // Services & Startup management (docs/SERVICES-STARTUP-SPEC.md). The
+    // commands are validated here and re-validated by the worker's own policy,
+    // so a stale or spoofed UI cannot widen the surface.
+
+    public Task<BattCtlResult> SetBattCtlTaskEnabledAsync(
+        string taskName,
+        bool enabled,
+        CancellationToken cancellationToken)
+    {
+        var normalized = taskName switch
+        {
+            "BattCtl" => "BattCtl",
+            "BattCtlHistory" => "BattCtlHistory",
+            "BattCtlResume" => "BattCtlResume",
+            _ => throw new ArgumentOutOfRangeException(nameof(taskName), taskName,
+                "Task must be BattCtl, BattCtlHistory, or BattCtlResume."),
+        };
+
+        // A disabled BattCtl task cannot be triggered to process its own enable
+        // command, so that one request goes through the hidden recovery task.
+        // A disable triggers BattCtl and the current worker run publishes its
+        // verified result before it exits.
+        var triggerTask = normalized == "BattCtl" && enabled ? RecoveryTaskName : TaskName;
+        return ExecuteManagementCommandAsync(
+            $"task:{(enabled ? "enable" : "disable")}:{normalized}", triggerTask, cancellationToken);
+    }
+
+    public Task<BattCtlResult> SetServiceStartTypeAsync(
+        string serviceName,
+        ServiceStartType target,
+        CancellationToken cancellationToken)
+    {
+        if (target is not (ServiceStartType.Automatic or ServiceStartType.Manual))
+        {
+            throw new ArgumentOutOfRangeException(nameof(target), target,
+                "Only Automatic and Manual start types can be set.");
+        }
+
+        var targetWord = target == ServiceStartType.Automatic ? "auto" : "manual";
+        return ExecuteManagementCommandAsync(
+            $"service:{targetWord}:{Base64UrlEncode(serviceName)}", TaskName, cancellationToken);
+    }
+
+    private async Task<BattCtlResult> ExecuteManagementCommandAsync(
+        string command, string triggerTaskName, CancellationToken cancellationToken)
+    {
+        var result = await ExecuteAsync(command, triggerTaskName, cancellationToken, allowSnapshotDegraded: false)
+            .ConfigureAwait(false);
+        return new BattCtlResult(result.ExitCode, string.Join(Environment.NewLine, result.PayloadLines));
+    }
+
+    // Unpadded Base64URL of the UTF-8 name (RFC 4648 section 5). The worker
+    // decodes strictly and refuses padding.
+    private static string Base64UrlEncode(string value)
+    {
+        return Convert.ToBase64String(Encoding.UTF8.GetBytes(value))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private Task<WorkerResponse> ExecuteAsync(string command, CancellationToken cancellationToken, bool allowSnapshotDegraded)
+    {
+        return ExecuteAsync(command, TaskName, cancellationToken, allowSnapshotDegraded);
+    }
+
+    private async Task<WorkerResponse> ExecuteAsync(
+        string command, string triggerTaskName, CancellationToken cancellationToken, bool allowSnapshotDegraded)
     {
         await _requestLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -79,7 +145,7 @@ public sealed class BattCtlClient
                     throw new BattCtlException(BattCtlError.MailboxBusy, 3, "Another battctl request is in progress.");
                 }
 
-                var response = await RunRequestAsync(command, cancellationToken).ConfigureAwait(false);
+                var response = await RunRequestAsync(command, triggerTaskName, cancellationToken).ConfigureAwait(false);
                 if (response is not null)
                 {
                     // Snapshot exit 1 and 2 both carry a valid degraded payload; parse it.
@@ -138,7 +204,7 @@ public sealed class BattCtlClient
         }
     }
 
-    private static async Task<WorkerResponse?> RunRequestAsync(string command, CancellationToken cancellationToken)
+    private static async Task<WorkerResponse?> RunRequestAsync(string command, string triggerTaskName, CancellationToken cancellationToken)
     {
         if (!Directory.Exists(MailboxPath))
         {
@@ -163,7 +229,7 @@ public sealed class BattCtlClient
             throw new BattCtlException(BattCtlError.NotInstalled, 4, "BattCtl mailbox is not accessible.", exception);
         }
 
-        await StartScheduledTaskAsync(cancellationToken).ConfigureAwait(false);
+        await StartScheduledTaskAsync(triggerTaskName, cancellationToken).ConfigureAwait(false);
 
         var deadline = Stopwatch.StartNew();
         while (deadline.Elapsed < RequestTimeout)
@@ -230,7 +296,7 @@ public sealed class BattCtlClient
         return null;
     }
 
-    private static async Task StartScheduledTaskAsync(CancellationToken cancellationToken)
+    private static async Task StartScheduledTaskAsync(string taskName, CancellationToken cancellationToken)
     {
         using var process = new Process
         {
@@ -243,7 +309,7 @@ public sealed class BattCtlClient
         };
         process.StartInfo.ArgumentList.Add("/run");
         process.StartInfo.ArgumentList.Add("/tn");
-        process.StartInfo.ArgumentList.Add(TaskName);
+        process.StartInfo.ArgumentList.Add(taskName);
 
         try
         {
@@ -264,7 +330,7 @@ public sealed class BattCtlClient
         }
         catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
         {
-            throw new BattCtlException(BattCtlError.TaskStartFailed, 4, "Could not start the BattCtl scheduled task.", exception);
+            throw new BattCtlException(BattCtlError.TaskStartFailed, 4, $"Could not start the {taskName} scheduled task.", exception);
         }
 
         if (process.ExitCode != 0)
@@ -287,6 +353,11 @@ public sealed class BattCtlClient
             // calibration bit, no battery, no charger, or a cycle already
             // blocking the request). The payload stays the message.
             6 => BattCtlError.CalibrationRefused,
+            // Refusal, not failure: a management command named an unknown,
+            // denied, protected, unsupported, or self-disable-unsafe task or
+            // service, and no write was attempted. The REFUSED payload stays
+            // the message.
+            7 => BattCtlError.ManagementRefused,
             _ => BattCtlError.BadRequest
         };
 
@@ -309,7 +380,10 @@ public enum BattCtlError
     GpuRefused,
     MailboxBusy,
     // Appended last so existing numeric values stay stable for consumers.
-    CalibrationRefused
+    CalibrationRefused,
+    // Appended last for the same reason: the Services & Startup page's
+    // management refusals (worker exit code 7).
+    ManagementRefused
 }
 
 public sealed class BattCtlException : Exception

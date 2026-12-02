@@ -42,6 +42,9 @@ Fluent card and spacing tokens), built as the replacement for Care Center's batt
   is kept for 90 days.
 - **Settings** -- launch at login, re-apply the saved limit, restore log, JSON export,
   and the GitHub update check.
+- **Services & Startup** -- turn the BattCtl background tasks on or off, manage Windows
+  startup apps, and switch service startup between Automatic and Manual. Changes go
+  through the same SYSTEM worker, so the app never asks for UAC.
 - **Tray** -- icon with a quick-toggle menu and a live tooltip that keeps updating while
   the window is hidden. The same battery mark is used for the window/taskbar icon, the
   title bar, the Start Menu shortcut, and the installer.

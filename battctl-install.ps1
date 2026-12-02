@@ -5,6 +5,8 @@
       * registers the on-demand scheduled task "BattCtl" (SYSTEM, highest privileges, 60s cap)
       * registers the boot/resume scheduled task "BattCtlResume" (SYSTEM, highest privileges)
       * registers the battery-history sampler task "BattCtlHistory" (SYSTEM, every 5 min)
+      * registers the hidden on-demand recovery task "BattCtlRecovery"
+        (SYSTEM, highest privileges, 60s cap; re-enables BattCtl without UAC)
       * creates C:\ProgramData\battctl\history and grants the invoking user read
     Self-elevates via UAC on the first run. Re-run it any time to update.
     -Quiet skips self-elevation and the interactive output (used by the Inno Setup
@@ -30,6 +32,7 @@ $HistoryDir = Join-Path $DataDir 'history'
 $TaskName  = 'BattCtl'
 $ResumeTaskName = 'BattCtlResume'
 $HistoryTaskName = 'BattCtlHistory'
+$RecoveryTaskName = 'BattCtlRecovery'
 $WorkerSrc = Join-Path $SourceDir 'battctl-worker.ps1'
 $WorkerDst = Join-Path $TargetDir 'battctl-worker.ps1'
 $FrontendPsSrc  = Join-Path $SourceDir 'battctl.ps1'
@@ -175,6 +178,20 @@ Register-ScheduledTask -TaskName $HistoryTaskName -Action $historyAction -Princi
 # Harmless for a read-only sampler, and it keeps the task visible to a
 # non-elevated `schtasks /query` for troubleshooting.
 Grant-TaskInteractiveUsersRun $HistoryTaskName
+
+# Hidden on-demand recovery task: the app's only way to re-enable a disabled
+# BattCtl task without UAC. Trigger-only (the app runs it after writing a
+# nonce-tagged request) and never a user-facing background task; the worker's
+# -Action recovery mode accepts only task:enable:BattCtl from the mailbox.
+$recoveryAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $WorkerDst + '" -Action recovery')
+$recoverySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Seconds 60) -MultipleInstances IgnoreNew -Hidden
+Register-ScheduledTask -TaskName $RecoveryTaskName -Action $recoveryAction -Principal $principal `
+    -Settings $recoverySettings -Force | Out-Null
+# Interactive users must be able to trigger it without UAC: that is the whole
+# point of the recovery path.
+Grant-TaskInteractiveUsersRun $RecoveryTaskName
 
 Say ''
 Say 'Installed:'

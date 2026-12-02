@@ -13,6 +13,7 @@ public partial class App : Application
     public static MainViewModel ViewModel { get; private set; } = null!;
     public static UpdateService UpdateService { get; private set; } = null!;
     public static HistoryViewModel History { get; private set; } = null!;
+    public static ServicesStartupViewModel? ServicesStartup { get; private set; }
 
     private TrayService? _tray;
 
@@ -49,6 +50,15 @@ public partial class App : Application
         // App.History during x:Bind's initial evaluation, which runs inside
         // the Frame navigation below.
         History = new HistoryViewModel(new HistoryStore());
+
+        // ServicesStartup must exist before the window navigates:
+        // ServicesStartupPage binds App.ServicesStartup during x:Bind's
+        // initial evaluation, which runs inside the Frame navigation below.
+        ServicesStartup = new ServicesStartupViewModel(
+            new BattCtlClient(),
+            new WindowsManagementService(),
+            Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
+                ?? throw new InvalidOperationException("The UI thread has no DispatcherQueue."));
 
         ShowMainWindow();
 
@@ -272,6 +282,7 @@ public partial class App : Application
         // Dispose also cancels the shutdown token and releases the power request.
         ViewModel.Dispose();
         History.Dispose();
+        ServicesStartup?.Dispose();
         _tray?.Dispose();
         Environment.Exit(0);
     }

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('', 'status', 'on', 'off', 'toggle', 'restore', 'snapshot', 'sample',
+    [ValidateSet('', 'status', 'on', 'off', 'toggle', 'restore', 'snapshot', 'sample', 'recovery',
         'gpu:status', 'gpu:on', 'gpu:off')]
     [string]$Action = ''
 )
@@ -24,11 +24,24 @@ param(
                       command in {status,on,off,toggle,snapshot,calibration:on,
                                   calibration:off,calibration:status,
                                   gpu:status,gpu:on,gpu:off}
+                      plus the app-only management commands (never exposed by
+                      battctl.ps1; see "Services & Startup" in the spec):
+                                  task:enable:<BattCtl|BattCtlHistory|BattCtlResume>
+                                  task:disable:<BattCtl|BattCtlHistory|BattCtlResume>
+                                  service:<auto|manual>:<base64url service name>
         result.txt  : "<nonce>|<exitcode>" NL <message lines...>
 
     Exit: 0 ok | 1 wmi/provider failure | 2 feature absent (or no NVIDIA dGPU for gpu:*)
           | 4 bad request | 5 refused by a GPU safety guard (gpu:* commands)
           | 6 refused while a battery calibration cycle is running
+          | 7 management refused: the named task or service is unknown, denied,
+            protected, unsupported, or its recovery precondition is missing;
+            no write was attempted
+
+    -Action recovery is the hidden BattCtlRecovery task's mode: it consumes
+    the mailbox itself (nonce-tagged like every other request), accepts only
+    task:enable:BattCtl, and exists so the app can re-enable a disabled BattCtl
+    task without UAC.
 
     Firmware access is serialized with the Global\battctl-firmware mutex
     (Invoke-FirmwareLocked): every BatteryControl read-modify-write and the
@@ -685,21 +698,449 @@ function Add-HistorySample {
     }
 }
 
+# ---------------- services & startup management -------------------------------
+# task:*/service:* mailbox commands for the app's Services & Startup page.
+# The worker owns the policy: the UI's CanToggle flag is not a security
+# boundary. Dispatch happens before the BatteryControl lookup and every path
+# terminates via Emit, so a management command can never fall through to
+# charge-limit code.
+
+$ManagementServiceDenyList = @(
+    'WinDefend', 'MsMpSvc', 'MDCoreSvc', 'WdNisSvc', 'Sense',
+    'SecurityHealthService', 'wscsvc', 'mpssvc', 'MpsSvc', 'BFE',
+    'RpcSs', 'RpcEptMapper', 'RpcLocator', 'DcomLaunch', 'PlugPlay',
+    'Power', 'EventLog', 'SamSs', 'Schedule', 'ProfSvc',
+    'Winmgmt', 'Appinfo', 'LanmanWorkstation', 'LanmanServer', 'Dhcp',
+    'Dnscache', 'NlaSvc', 'NSI', 'WaaSMedicSvc', 'TrustedInstaller',
+    'wuauserv', 'WSLService', 'BattCtlRecovery'
+)
+
+function Encode-Base64UrlUtf8([string]$value) {
+    # Unpadded Base64URL of the UTF-8 name; the app encodes the same way.
+    $bytes = [Text.Encoding]::UTF8.GetBytes($value)
+    return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function Decode-Base64UrlUtf8([string]$value) {
+    # Strict unpadded Base64URL: alphabet check first, then the standard
+    # decoder. Returns $null on any deviation. The result is only ever used as
+    # a name; no command is ever built from it.
+    if ([string]::IsNullOrEmpty($value) -or $value -notmatch '^[A-Za-z0-9_-]+$') { return $null }
+    $padded = $value.Replace('-', '+').Replace('_', '/')
+    switch ($padded.Length % 4) {
+        2 { $padded += '==' }
+        3 { $padded += '=' }
+        0 { }
+        default { return $null }
+    }
+    try { return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($padded)) } catch { return $null }
+}
+
+function Test-ManagementServiceDenied([string]$name) {
+    # Windows service names are case-insensitive, so the deny-list is too.
+    foreach ($entry in $script:ManagementServiceDenyList) {
+        if ($name -ieq $entry) { return $true }
+    }
+    return $false
+}
+
+function Get-ManagementTaskDefinition {
+    # Fixed allow-list: the only tasks a management command may mutate.
+    # BattCtlRecovery is deliberately absent - it is enable-only through the
+    # recovery mode and never a user-facing toggle target.
+    return @(
+        @{ Name = 'BattCtl';        Description = 'Runs the privileged battery worker when the app sends a request.' }
+        @{ Name = 'BattCtlHistory'; Description = 'Records one battery history sample every five minutes.' }
+        @{ Name = 'BattCtlResume';  Description = 'Re-applies the saved limit at startup and after resume.' }
+    )
+}
+
+function Get-ManagementTaskState([string]$name) {
+    # One fixed task via the ScheduledTasks cmdlets: exists/enabled/scheduler
+    # state/last result. Returns $null when the task is missing.
+    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    if ($null -eq $task) { return $null }
+    $state = switch ([int]$task.State) {
+        1 { 'Disabled' }
+        2 { 'Queued' }
+        3 { 'Ready' }
+        4 { 'Running' }
+        default { 'Unknown' }
+    }
+    $lastResult = $null
+    try {
+        $info = Get-ScheduledTaskInfo -TaskName $name -ErrorAction Stop
+        if ($null -ne $info.LastTaskResult) { $lastResult = [int]$info.LastTaskResult }
+    } catch { $lastResult = $null }
+    $enabled = $false
+    if ($null -ne $task.Settings -and $null -ne $task.Settings.Enabled) { $enabled = [bool]$task.Settings.Enabled }
+    return [pscustomobject]@{
+        Exists = $true
+        Enabled = $enabled
+        State = $state
+        LastTaskResult = $lastResult
+    }
+}
+
+function Set-ManagementTaskEnabled([string]$name, [bool]$enabled) {
+    # Allow-list re-checked here so the mutation cannot be reached past a
+    # dispatch bug. Changes only Enabled, verifies, and rolls the original
+    # state back when the write or the verify fails. Returns a refusal, an
+    # outcome with a payload line, or a phase-tagged failure; the caller
+    # translates that into the mailbox.
+    $definition = $null
+    foreach ($candidate in Get-ManagementTaskDefinition) {
+        if ($candidate.Name -ieq $name) { $definition = $candidate; break }
+    }
+    if ($null -eq $definition) {
+        return @{ refused = $true; reason = 'unknown'; message = ("Task '{0}' is not a BattCtl management target." -f $name) }
+    }
+
+    # Disabling BattCtl without a working recovery path would leave the app
+    # with no privileged path until a manual schtasks call. Refuse before any
+    # write when BattCtlRecovery is missing or disabled.
+    if (-not $enabled -and $definition.Name -ieq 'BattCtl') {
+        $recovery = Get-ManagementTaskState 'BattCtlRecovery'
+        if ($null -eq $recovery -or -not $recovery.Enabled) {
+            return @{ refused = $true; reason = 'recovery-missing'; message = 'BattCtlRecovery is missing or disabled; BattCtl cannot be disabled safely.' }
+        }
+    }
+
+    $current = Get-ManagementTaskState $definition.Name
+    if ($null -eq $current) {
+        return @{ refused = $true; reason = 'unknown'; message = ("Task '{0}' does not exist." -f $definition.Name) }
+    }
+
+    if ($current.Enabled -eq $enabled) {
+        # Idempotent: already in the requested state, no write.
+        $payload = 'TASK|{0}|{1}|{2}' -f $definition.Name, $(if ($enabled) { 1 } else { 0 }), $current.State
+        return @{ ok = $true; code = 0; payload = $payload }
+    }
+
+    $before = $current.Enabled
+    try {
+        if ($enabled) { Enable-ScheduledTask -TaskName $definition.Name -ErrorAction Stop | Out-Null }
+        else { Disable-ScheduledTask -TaskName $definition.Name -ErrorAction Stop | Out-Null }
+    } catch {
+        return @{ ok = $false; code = 1; phase = 'write'; message = ("could not change task '{0}': {1}" -f $definition.Name, $_.Exception.Message) }
+    }
+
+    # Verify with a short settle sleep, the same pattern the firmware writes use.
+    Start-Sleep -Milliseconds 300
+    $verified = $null
+    try { $verified = Get-ManagementTaskState $definition.Name } catch { $verified = $null }
+    if ($null -eq $verified -or $verified.Enabled -ne $enabled) {
+        # Restore the pre-write value through the same privileged path; for a
+        # failed BattCtl disable that is an enable, which keeps the app's
+        # privileged path alive before this run exits.
+        $rollbackError = $null
+        try {
+            if ($before) { Enable-ScheduledTask -TaskName $definition.Name -ErrorAction Stop | Out-Null }
+            else { Disable-ScheduledTask -TaskName $definition.Name -ErrorAction Stop | Out-Null }
+        } catch {
+            $rollbackError = $_.Exception.Message
+        }
+        if ($null -ne $rollbackError) {
+            return @{ ok = $false; code = 1; phase = 'rollback'; message = ("task '{0}' did not reach the requested state and the original state could not be restored: {1}" -f $definition.Name, $rollbackError) }
+        }
+        return @{ ok = $false; code = 1; phase = 'verify'; message = ("task '{0}' did not reach the requested state; the original state was restored." -f $definition.Name) }
+    }
+
+    $payload = 'TASK|{0}|{1}|{2}' -f $definition.Name, $(if ($enabled) { 1 } else { 0 }), $verified.State
+    return @{ ok = $true; code = 0; payload = $payload }
+}
+
+function Get-ImageExecutablePath([string]$imagePath) {
+    # First executable path from a service ImagePath, quoted or unquoted.
+    # Read-only: the path feeds the version-metadata read, never a command.
+    $expanded = [Environment]::ExpandEnvironmentVariables($imagePath.Trim())
+    if ($expanded.StartsWith('"')) {
+        $end = $expanded.IndexOf('"', 1)
+        if ($end -gt 1) { return $expanded.Substring(1, $end - 1).Trim() }
+        return $expanded.Trim('"').Trim()
+    }
+    $tokens = @($expanded -split ' ' | Where-Object { $_ -ne '' })
+    $candidate = ''
+    foreach ($token in $tokens) {
+        $next = if ($candidate -eq '') { $token } else { "$candidate $token" }
+        if (Test-Path -LiteralPath $next -PathType Leaf) { $candidate = $next; break }
+    }
+    if ($candidate -eq '' -and $tokens.Count -gt 0) { $candidate = $tokens[0] }
+    return $candidate.Trim()
+}
+
+function Get-ManagementServiceMetadata([string]$name) {
+    # Decoded service name in, policy decision out: a refusal hashtable, or the
+    # original StartType, delayed flag, and running state the mutation needs
+    # for verify and rollback. Deny-list, protection, driver, per-user,
+    # Microsoft, and unknown-publisher services are all refused here.
+    $cim = $null
+    try {
+        $cim = Get-CimInstance -ClassName Win32_Service -Filter ("Name = '{0}'" -f ($name -replace "'", "''")) -ErrorAction Stop
+    } catch { $cim = $null }
+    if ($null -eq $cim) {
+        return @{ refused = $true; reason = 'unknown'; message = ("Service '{0}' was not found." -f $name) }
+    }
+
+    $regStart = -1
+    $regType = 0
+    $launchProtected = 0
+    try {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\' + $name, $false)
+        if ($null -eq $key) {
+            return @{ refused = $true; reason = 'unknown'; message = ("Service '{0}' was not found." -f $name) }
+        }
+        try {
+            $regStart = [int]$key.GetValue('Start', -1)
+            $regType = [int]$key.GetValue('Type', 0)
+            $launchProtected = [int]$key.GetValue('LaunchProtected', 0)
+        } finally {
+            $key.Close()
+        }
+    } catch {
+        return @{ refused = $true; reason = 'unknown'; message = ("Service '{0}' could not be read: {1}" -f $name, $_.Exception.Message) }
+    }
+
+    if ((($regType -band 0x0F) -ne 0) -or (($regType -band 0x30) -eq 0)) {
+        return @{ refused = $true; reason = 'unsupported'; message = ("Service '{0}' is a driver or another non-Win32 service type." -f $name) }
+    }
+    if ($name -match '_L[0-9A-Fa-f]+$') {
+        return @{ refused = $true; reason = 'unsupported'; message = ("Service '{0}' is a per-user service instance." -f $name) }
+    }
+    if ($launchProtected -ne 0) {
+        return @{ refused = $true; reason = 'protected'; message = ("Service '{0}' is a launch-protected service." -f $name) }
+    }
+    if (Test-ManagementServiceDenied $name) {
+        return @{ refused = $true; reason = 'denied'; message = ("Service '{0}' is on the protected deny-list." -f $name) }
+    }
+    if ($regStart -ne 2 -and $regStart -ne 3) {
+        return @{ refused = $true; reason = 'unsupported'; message = ("Service '{0}' has a start type other than Automatic or Manual." -f $name) }
+    }
+
+    # Publisher from the executable's version metadata. The path is read,
+    # never executed. Microsoft is the publisher or a Windows service host
+    # under %SystemRoot%; an unknown publisher is refused.
+    $exePath = Get-ImageExecutablePath ([string]$cim.PathName)
+    $publisher = ''
+    if ($exePath -ne '' -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        try {
+            $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
+            if ($null -ne $versionInfo.CompanyName) { $publisher = $versionInfo.CompanyName.Trim() }
+        } catch { $publisher = '' }
+    }
+    $isMicrosoft = ($publisher -ne '' -and $publisher.StartsWith('Microsoft', [StringComparison]::OrdinalIgnoreCase)) -or
+        ($exePath -ne '' -and $exePath.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase))
+    if ($isMicrosoft) {
+        return @{ refused = $true; reason = 'denied'; message = ("Service '{0}' is a Microsoft service." -f $name) }
+    }
+    if ($publisher -eq '') {
+        return @{ refused = $true; reason = 'unknown'; message = ("The publisher of service '{0}' could not be identified." -f $name) }
+    }
+
+    $delayed = $false
+    if ($null -ne $cim.PSObject.Properties['DelayedAutoStart']) { $delayed = [bool]$cim.DelayedAutoStart }
+    $state = 'Unknown'
+    try {
+        $controller = Get-Service -Name $name -ErrorAction Stop
+        $state = switch ([int]$controller.Status) {
+            1 { 'Stopped' }
+            2 { 'StartPending' }
+            3 { 'StopPending' }
+            4 { 'Running' }
+            5 { 'ContinuePending' }
+            6 { 'PausePending' }
+            7 { 'Paused' }
+            default { 'Unknown' }
+        }
+    } catch { $state = 'Unknown' }
+
+    return @{ metadata = [pscustomobject]@{
+        Name = [string]$cim.Name
+        Start = $regStart
+        DelayedAutoStart = $delayed
+        State = $state
+    } }
+}
+
+function Set-ManagementServiceStartType([string]$name, [string]$target) {
+    # Only auto (Automatic) and manual (Manual) are legal mutation targets.
+    # Changes only StartType, verifies it plus the delayed flag, and restores
+    # the original StartType when the write or the verify fails.
+    if ($target -ne 'auto' -and $target -ne 'manual') {
+        return @{ refused = $true; reason = 'unsupported'; message = ("Target start type '{0}' is not supported; use auto or manual." -f $target) }
+    }
+
+    # The deny policy is applied again inside the mutation path, independent of
+    # whatever the caller decided.
+    $policy = Get-ManagementServiceMetadata $name
+    if ($null -ne $policy.refused) { return $policy }
+    $meta = $policy.metadata
+
+    $targetStart = 2
+    if ($target -eq 'manual') { $targetStart = 3 }
+    $startTypeWord = 'Automatic'
+    if ($target -eq 'manual') { $startTypeWord = 'Manual' }
+
+    if ($meta.Start -eq $targetStart) {
+        # Idempotent: already in the requested state, no write.
+        $payload = 'SERVICE|{0}|{1}|{2}' -f (Encode-Base64UrlUtf8 $meta.Name), $startTypeWord, $meta.State
+        return @{ ok = $true; code = 0; payload = $payload }
+    }
+
+    try {
+        if ($targetStart -eq 2) { Set-Service -Name $meta.Name -StartupType Automatic -ErrorAction Stop }
+        else { Set-Service -Name $meta.Name -StartupType Manual -ErrorAction Stop }
+    } catch {
+        return @{ ok = $false; code = 1; phase = 'write'; message = ("could not change service '{0}': {1}" -f $meta.Name, $_.Exception.Message) }
+    }
+
+    # Verify the StartType read-back and that the delayed-auto flag survived
+    # untouched; any drift triggers the rollback below.
+    Start-Sleep -Milliseconds 300
+    $verified = $null
+    try { $verified = Get-ManagementServiceMetadata $meta.Name } catch { $verified = $null }
+    $verifiedMeta = $null
+    if ($null -ne $verified -and $null -eq $verified.refused) { $verifiedMeta = $verified.metadata }
+    if ($null -eq $verifiedMeta -or $verifiedMeta.Start -ne $targetStart -or
+        $verifiedMeta.DelayedAutoStart -ne $meta.DelayedAutoStart) {
+        $rollbackError = $null
+        try {
+            if ($meta.Start -eq 2) { Set-Service -Name $meta.Name -StartupType Automatic -ErrorAction Stop }
+            elseif ($meta.Start -eq 3) { Set-Service -Name $meta.Name -StartupType Manual -ErrorAction Stop }
+        } catch {
+            $rollbackError = $_.Exception.Message
+        }
+        if ($null -ne $rollbackError) {
+            return @{ ok = $false; code = 1; phase = 'rollback'; message = ("service '{0}' did not reach the requested state and the original start type could not be restored: {1}" -f $meta.Name, $rollbackError) }
+        }
+        return @{ ok = $false; code = 1; phase = 'verify'; message = ("service '{0}' did not reach the requested state; the original start type was restored." -f $meta.Name) }
+    }
+
+    $payload = 'SERVICE|{0}|{1}|{2}' -f (Encode-Base64UrlUtf8 $meta.Name), $startTypeWord, $verifiedMeta.State
+    return @{ ok = $true; code = 0; payload = $payload }
+}
+
+function Invoke-ManagementCommand([string]$command) {
+    # $command is the raw, case-preserved mailbox command: the Base64URL
+    # service-name field is case-sensitive and must not have been lowercased.
+    # Always terminates via Emit.
+    if ($command -like 'task:*') {
+        $segments = @($command -split ':')
+        if ($segments.Count -ne 3 -or ($segments[1] -ne 'enable' -and $segments[1] -ne 'disable')) {
+            Say 'ERROR: malformed request.'
+            Emit $nonce 4
+        }
+        $outcome = Set-ManagementTaskEnabled -Name $segments[2] -Enabled ($segments[1] -eq 'enable')
+        if ($outcome.refused) {
+            Say ('REFUSED|task|' + (Encode-Base64UrlUtf8 $segments[2]) + '|' + $outcome.reason + '|' + $outcome.message)
+            Emit $nonce 7
+        }
+        if ($outcome.ok) {
+            Say $outcome.payload
+            Emit $nonce 0
+        }
+        Say ('ERROR|' + $outcome.phase + '|' + $outcome.message)
+        Emit $nonce 1
+    }
+
+    if ($command -like 'service:*') {
+        $segments = @($command -split ':')
+        if ($segments.Count -ne 3 -or ($segments[1] -ne 'auto' -and $segments[1] -ne 'manual')) {
+            Say 'ERROR: malformed request.'
+            Emit $nonce 4
+        }
+        $name = Decode-Base64UrlUtf8 $segments[2]
+        if ($null -eq $name) {
+            Say 'ERROR: the service name is not valid Base64URL.'
+            Emit $nonce 4
+        }
+        # Shape check of the decoded name: no wildcard, path, or expression
+        # characters can reach the service lookups.
+        if ($name -notmatch '^[A-Za-z0-9_.\-]{1,256}$') {
+            Say ('REFUSED|service|' + $segments[2] + '|unknown|The decoded service name is not a valid service name.')
+            Emit $nonce 7
+        }
+        $outcome = Set-ManagementServiceStartType -Name $name -Target $segments[1]
+        if ($outcome.refused) {
+            Say ('REFUSED|service|' + $segments[2] + '|' + $outcome.reason + '|' + $outcome.message)
+            Emit $nonce 7
+        }
+        if ($outcome.ok) {
+            Say $outcome.payload
+            Emit $nonce 0
+        }
+        Say ('ERROR|' + $outcome.phase + '|' + $outcome.message)
+        Emit $nonce 1
+    }
+
+    # Unreachable with the parser whitelist. Terminate rather than fall through
+    # to the charge-limit write below.
+    Say 'ERROR: malformed request.'
+    Emit $nonce 4
+}
+
+function Invoke-RecoveryCommand {
+    # -Action recovery: the hidden BattCtlRecovery task's mailbox-consuming
+    # mode. The app writes the normal nonce-tagged request and triggers this
+    # task, because a disabled BattCtl task cannot run to enable itself.
+    # Accepts only task:enable:BattCtl; never the restore path, never the
+    # BatteryControl dispatch.
+    $nonce = ''
+    $command = ''
+    try { $req = [IO.File]::ReadAllText($ReqPath) } catch { Say 'ERROR: cannot read request file.'; Emit '' 1 }
+    $parts = $req.Trim() -split '\|', 2
+    if ($parts.Count -ge 1) { $nonce = $parts[0].Trim() }
+    if ($parts.Count -ge 2) { $command = $parts[1].Trim() }
+    if ($nonce -notmatch '^[0-9A-Za-z]{4,64}$' -or $command -cne 'task:enable:BattCtl') {
+        Say 'ERROR: malformed request.'
+        Emit $nonce 4
+    }
+
+    # The helper must itself be enabled: a disabled helper cannot have been
+    # triggered legitimately, and honouring the request would bypass the
+    # recovery guard.
+    $recovery = Get-ManagementTaskState 'BattCtlRecovery'
+    if ($null -eq $recovery -or -not $recovery.Enabled) {
+        Say ('REFUSED|task|' + (Encode-Base64UrlUtf8 'BattCtl') + '|recovery-missing|BattCtlRecovery is missing or disabled.')
+        Emit $nonce 7
+    }
+
+    $outcome = Set-ManagementTaskEnabled -Name 'BattCtl' -Enabled $true
+    if ($outcome.refused) {
+        Say ('REFUSED|task|' + (Encode-Base64UrlUtf8 'BattCtl') + '|' + $outcome.reason + '|' + $outcome.message)
+        Emit $nonce 7
+    }
+    if ($outcome.ok) {
+        Say $outcome.payload
+        Emit $nonce 0
+    }
+    Say ('ERROR|' + $outcome.phase + '|' + $outcome.message)
+    Emit $nonce 1
+}
+
 $directMode = -not [string]::IsNullOrEmpty($Action)
 $command = ''
+$commandRaw = ''
 if ($directMode) {
+    # Recovery mode branches before everything else; see Invoke-RecoveryCommand.
+    if ($Action -eq 'recovery') { Invoke-RecoveryCommand }
     $command = $Action.ToLower()
 } else {
     # ---------------- parse request ---------------------------------------------
-    $nonce = ''; $command = ''
+    # $commandRaw keeps the original case: task commands name exact tasks and
+    # the Base64URL service-name field is case-sensitive.
+    $nonce = ''; $command = ''; $commandRaw = ''
     try { $req = [IO.File]::ReadAllText($ReqPath) } catch { Say 'ERROR: cannot read request file.'; Emit '' 1 }
     $parts = $req.Trim() -split '\|', 2
-    if ($parts.Count -ge 1) { $nonce   = $parts[0].Trim() }
-    if ($parts.Count -ge 2) { $command = $parts[1].Trim().ToLower() }
+    if ($parts.Count -ge 1) { $nonce      = $parts[0].Trim() }
+    if ($parts.Count -ge 2) { $commandRaw = $parts[1].Trim() }
+    $command = $commandRaw.ToLower()
     if ($nonce -notmatch '^[0-9A-Za-z]{4,64}$' -or
-        @('status', 'on', 'off', 'toggle', 'snapshot',
-          'calibration:on', 'calibration:off', 'calibration:status',
-          'gpu:status', 'gpu:on', 'gpu:off') -notcontains $command) {
+        ($command -notmatch '^task:(enable|disable):[A-Za-z0-9_-]+$' -and
+         $command -notmatch '^service:(auto|manual):[A-Za-z0-9_-]+$' -and
+         @('status', 'on', 'off', 'toggle', 'snapshot',
+           'calibration:on', 'calibration:off', 'calibration:status',
+           'gpu:status', 'gpu:on', 'gpu:off') -notcontains $command)) {
         Say 'ERROR: malformed request.'
         Emit $nonce 4
     }
@@ -723,6 +1164,15 @@ if ($directMode -and $command -eq 'sample') {
     try { Add-HistorySample; exit 0 } catch {
         Direct-Exit 1 ('history sample failed: ' + $_.Exception.Message)
     }
+}
+
+# Management dispatch. Must sit before the BatteryControl lookup, just as the
+# GPU dispatch does: task:*/service:* commands never touch the firmware, and a
+# fall-through would reach the charge-limit write with $bc = $null. The raw
+# command is passed because the Base64URL service-name field is case-sensitive.
+# Invoke-ManagementCommand always terminates via Emit.
+if ($command -like 'task:*' -or $command -like 'service:*') {
+    Invoke-ManagementCommand $commandRaw
 }
 
 # ---------------- WMI --------------------------------------------------------

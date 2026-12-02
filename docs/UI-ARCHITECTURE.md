@@ -39,11 +39,21 @@ mailbox.
 `nonce` matches `^[0-9A-Za-z]{4,64}$`. `command` is one of
 `status`, `on`, `off`, `toggle`, `restore`, `snapshot`,
 `gpu:status`, `gpu:on`, `gpu:off`, `calibration:on`, `calibration:off`,
-`calibration:status`.
+`calibration:status`, plus the app-only management commands
+`task:enable:<name>`, `task:disable:<name>`, `service:auto:<id>` and
+`service:manual:<id>` (below).
 
 `calibration:on` is worker-only: the CLI does not expose it, only the app sends
 it (via `battctl-worker.ps1` semantics through the mailbox). The CLI exposes
 `calibration:status` and `calibration:off`.
+
+`task:*` and `service:*` are app-only: the CLI (`battctl.ps1`) never exposes
+them. The worker accepts them only from the nonce mailbox and dispatches them
+before the `BatteryControl` lookup, so they can never reach charge-limit code.
+The parser keeps the raw case for these commands — the task names are exact
+(`BattCtl`, `BattCtlHistory`, `BattCtlResume`; the hidden `BattCtlRecovery` is
+never a mutation target) and the Base64URL service-name field is
+case-sensitive.
 
 `result.txt` — UTF-8, no BOM, line-oriented:
 
@@ -65,6 +75,80 @@ Exit codes are unchanged from v1:
 | 4 | bad request / mailbox or task missing |
 | 5 | refused by a GPU safety guard (`gpu:off` while the GPU drives a display, or with no other live adapter) |
 | 6 | refused by a calibration guard: a confirmed-active cycle, calibration not supported, or a refused precondition (AC offline, battery absent). An unknown/unreadable control state is not exit 6 — it is exit 1 |
+| 7 | management refused: the named task or service is unknown, denied, protected, unsupported, or its recovery precondition is missing. No write was attempted |
+
+### Management commands (task:\*, service:\*)
+
+The Services & Startup page mutates BattCtl scheduled tasks and service start
+types only through the SYSTEM worker; the app never touches task or service
+configuration itself. The mailbox envelope is unchanged and every response is
+nonce-scoped as usual.
+
+Task commands use exact task names, accepted only for `BattCtl`,
+`BattCtlHistory` and `BattCtlResume`:
+
+```
+task:enable:<name>            e.g. task:enable:BattCtlHistory
+task:disable:<name>
+```
+
+Service commands encode the exact service name (never a display name, path or
+wildcard) as unpadded Base64URL of its UTF-8 bytes:
+
+```
+service:auto:<base64url-service-name>      e.g. service:auto:QUNDSHZj
+service:manual:<base64url-service-name>    e.g. service:manual:YnJhdmU
+```
+
+A malformed Base64URL field is exit 4. The worker re-encodes the policy
+independently of the UI: unknown, deny-listed, launch-protected, Microsoft,
+unknown-publisher, per-user, driver, and non-Automatic/Manual services are
+refused with exit 7 and no write. Disabling `BattCtl` is refused unless the
+hidden `BattCtlRecovery` task exists and is enabled; re-enabling a disabled
+`BattCtl` is sent to `BattCtlRecovery` (a disabled task cannot run to process
+its own enable command), whose `-Action recovery` mode consumes the mailbox,
+accepts only the exact command `task:enable:BattCtl`, and emits the normal
+nonce-tagged response.
+
+Payload lines. A successful task mutation emits exactly one line:
+
+```
+TASK|<task-name>|<enabled>|<scheduler-state>
+```
+
+`<enabled>` is `1` or `0`; `<scheduler-state>` is `Unknown`, `Disabled`,
+`Queued`, `Ready` or `Running`.
+
+A successful service mutation emits exactly one line:
+
+```
+SERVICE|<base64url-service-name>|<start-type>|<service-state>
+```
+
+`<start-type>` is `Automatic` or `Manual`; `<service-state>` is `Running`,
+`Stopped`, `StartPending`, `StopPending`, `ContinuePending`, `PausePending`,
+`Paused` or `Unknown`. Only the StartType changes: `DelayedAutoStart`,
+`ImagePath`, the running state, and everything else are left untouched, and a
+failed write or read-back mismatch rolls the original StartType back.
+
+A refusal emits exactly one line:
+
+```
+REFUSED|<kind>|<base64url-id>|<reason-code>|<human-message>
+```
+
+`<kind>` is `task` or `service`; `<base64url-id>` is the task name or service
+name encoded as Base64URL UTF-8; `<reason-code>` is one of `unknown`,
+`denied`, `protected`, `unsupported`, `recovery-missing` or `self-disable`.
+
+A failure emits one line beginning with `ERROR|`:
+
+```
+ERROR|<phase>|<human-message>
+```
+
+`<phase>` is `read`, `write`, `verify` or `rollback`. No PowerShell stack
+trace ever reaches the mailbox payload.
 
 ### `snapshot` payload
 
