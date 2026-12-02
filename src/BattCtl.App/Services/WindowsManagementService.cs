@@ -133,7 +133,7 @@ public sealed class WindowsManagementService
                 // FileNotFoundException (HRESULT 0x80070002), not COMException.
                 return new BattCtlTaskInfo(name, description, Exists: false, Enabled: false,
                     SchedulerState: "Unknown", LastTaskResult: null, IsRecoveryTask: isRecovery,
-                    CanToggle: false, ReadOnlyReason: $"The {name} task does not exist.");
+                    CanToggle: false, ReadOnlyReason: $"The {name} scheduled task is not installed. Re-run the BattCtl installer to restore it.");
             }
 
             dynamic taskDynamic = task;
@@ -149,7 +149,7 @@ public sealed class WindowsManagementService
             return new BattCtlTaskInfo(name, description, Exists: true, Enabled: (bool)taskDynamic.Enabled,
                 SchedulerState: state, LastTaskResult: lastResult == 0 ? null : lastResult,
                 IsRecoveryTask: isRecovery, CanToggle: !isRecovery,
-                ReadOnlyReason: isRecovery ? "The recovery task is managed automatically." : null);
+                ReadOnlyReason: isRecovery ? "This recovery task belongs to BattCtl. It stays enabled so BattCtl can re-enable the worker without an administrator prompt." : null);
         }
         finally
         {
@@ -205,7 +205,7 @@ public sealed class WindowsManagementService
                 results.Add(info with
                 {
                     CanToggle = false,
-                    ReadOnlyReason = "Blocked by policy; Windows manages this entry.",
+                    ReadOnlyReason = "A Windows policy blocks changes to this startup entry, so BattCtl leaves it exactly as it is.",
                 });
             }
             else if (info.ApprovalState == StartupApprovalState.Unknown)
@@ -213,7 +213,7 @@ public sealed class WindowsManagementService
                 results.Add(info with
                 {
                     CanToggle = false,
-                    ReadOnlyReason = "The approval value has an unrecognized format.",
+                    ReadOnlyReason = "BattCtl could not read the saved approval state for this entry, so it will not change it. Use Task Manager to toggle it.",
                 });
             }
             else if (ambiguous.Contains(info.Id))
@@ -221,7 +221,7 @@ public sealed class WindowsManagementService
                 results.Add(info with
                 {
                     CanToggle = false,
-                    ReadOnlyReason = "The same file name exists in both Startup folders; the approval value cannot identify this copy.",
+                    ReadOnlyReason = "The same file name exists in both Startup folders, so BattCtl cannot tell which copy this approval belongs to. Use Task Manager instead.",
                 });
             }
             else
@@ -435,7 +435,7 @@ public sealed class WindowsManagementService
                 IsMicrosoft: false,
                 IsProtected: false,
                 CanToggle: false,
-                ReadOnlyReason: "Windows denied access to this service's configuration.");
+                ReadOnlyReason: "Windows denied access to this service's configuration, which usually means it is protected or per-user. Open Services (services.msc) to inspect it.");
         }
 
         try
@@ -455,7 +455,7 @@ public sealed class WindowsManagementService
                     IsMicrosoft: false,
                     IsProtected: false,
                     CanToggle: false,
-                    ReadOnlyReason: "Windows did not allow this service's configuration to be read.");
+                    ReadOnlyReason: "Windows would not return this service's configuration, so BattCtl cannot show or change its start type safely.");
             }
 
             var configured = config.Value;
@@ -495,13 +495,17 @@ public sealed class WindowsManagementService
             var isProtected = ReadLaunchProtected(serviceName);
 
             var reason =
-                DeniedServiceNames.Contains(serviceName) ? "This service is on the protected deny-list."
-                : isProtected ? "Windows protects this service from changes."
-                : isMicrosoft ? "Microsoft services are managed by Windows."
-                : publisher.Length == 0 ? "The publisher of this service could not be identified."
+                DeniedServiceNames.Contains(serviceName)
+                    ? "BattCtl blocks this service on purpose because changing it can break Windows or the battery controller. Open Services (services.msc) if you really need to change it."
+                : isProtected
+                    ? "Windows protects this service, so only a signed system component can change it. BattCtl leaves it untouched."
+                : isMicrosoft
+                    ? "This is a Windows service. Windows and Windows Update manage it, so BattCtl only changes third-party services."
+                : publisher.Length == 0
+                    ? "BattCtl could not read a publisher from this service's executable, so it cannot tell whether the service belongs to Windows or to an app. Open Services (services.msc) to change it manually."
                 : startType is ServiceStartType.Automatic or ServiceStartType.Manual
                     ? null
-                    : $"The start type {startType} cannot be changed here.";
+                    : $"This service starts as {startType}. BattCtl only switches between Automatic and Manual, and never disables a service or touches boot and system drivers.";
 
             return new WindowsServiceInfo(
                 Name: serviceName,

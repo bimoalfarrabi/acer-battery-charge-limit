@@ -988,21 +988,30 @@ function Set-ManagementServiceStartType([string]$name, [string]$target) {
     }
 
     try {
-        if ($targetStart -eq 2) { Set-Service -Name $meta.Name -StartupType Automatic -ErrorAction Stop }
+        if ($targetStart -eq 2) {
+            Set-Service -Name $meta.Name -StartupType Automatic -ErrorAction Stop
+            # Set-Service cannot keep a delayed-auto start, so restore the flag
+            # the service had before the change.
+            if ($meta.DelayedAutoStart) {
+                & sc.exe config $meta.Name start= delayed-auto | Out-Null
+            }
+        }
         else { Set-Service -Name $meta.Name -StartupType Manual -ErrorAction Stop }
     } catch {
         return @{ ok = $false; code = 1; phase = 'write'; message = ("could not change service '{0}': {1}" -f $meta.Name, $_.Exception.Message) }
     }
 
-    # Verify the StartType read-back and that the delayed-auto flag survived
-    # untouched; any drift triggers the rollback below.
+    # Verify the StartType read-back. The delayed-auto flag only applies to an
+    # Automatic start, so a Manual target is not compared against it: Windows
+    # reports it as false once the service is Manual.
     Start-Sleep -Milliseconds 300
     $verified = $null
     try { $verified = Get-ManagementServiceMetadata $meta.Name } catch { $verified = $null }
     $verifiedMeta = $null
     if ($null -ne $verified -and $null -eq $verified.refused) { $verifiedMeta = $verified.metadata }
-    if ($null -eq $verifiedMeta -or $verifiedMeta.Start -ne $targetStart -or
-        $verifiedMeta.DelayedAutoStart -ne $meta.DelayedAutoStart) {
+    $delayedOk = $true
+    if ($targetStart -eq 2) { $delayedOk = $verifiedMeta.DelayedAutoStart -eq $meta.DelayedAutoStart }
+    if ($null -eq $verifiedMeta -or $verifiedMeta.Start -ne $targetStart -or -not $delayedOk) {
         $rollbackError = $null
         try {
             if ($meta.Start -eq 2) { Set-Service -Name $meta.Name -StartupType Automatic -ErrorAction Stop }
@@ -1054,9 +1063,11 @@ function Invoke-ManagementCommand([string]$command) {
             Say 'ERROR: the service name is not valid Base64URL.'
             Emit $nonce 4
         }
-        # Shape check of the decoded name: no wildcard, path, or expression
-        # characters can reach the service lookups.
-        if ($name -notmatch '^[A-Za-z0-9_.\-]{1,256}$') {
+        # Shape check of the decoded name: service names legitimately contain
+        # spaces ("Killer Network Service"), so only block a path separator and
+        # control characters, which could escape the registry lookup. The WQL
+        # filter escapes quotes itself.
+        if ([string]::IsNullOrWhiteSpace($name) -or $name.Length -gt 256 -or $name -match '[\\\x00-\x1F]') {
             Say ('REFUSED|service|' + $segments[2] + '|unknown|The decoded service name is not a valid service name.')
             Emit $nonce 7
         }
