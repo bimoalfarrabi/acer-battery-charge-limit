@@ -69,7 +69,9 @@ public sealed partial class ServicesStartupPage : Page
         }
 
         if (e.PropertyName is "" or nameof(ServicesStartupViewModel.HasError)
-            or nameof(ServicesStartupViewModel.HasOutcomeMessage))
+            or nameof(ServicesStartupViewModel.HasOutcomeMessage)
+            or nameof(ServicesStartupViewModel.HasRevertedServices)
+            or nameof(ServicesStartupViewModel.RevertedSummary))
         {
             SyncInfoBars();
         }
@@ -131,6 +133,9 @@ public sealed partial class ServicesStartupPage : Page
 
     private void SyncInfoBars()
     {
+        RevertInfoBar.Message = ViewModel.RevertedSummary;
+        RevertInfoBar.IsOpen = ViewModel.HasRevertedServices;
+
         if (ViewModel.HasOutcomeMessage)
         {
             ManagementInfoBar.Severity = ViewModel.OutcomeIsError

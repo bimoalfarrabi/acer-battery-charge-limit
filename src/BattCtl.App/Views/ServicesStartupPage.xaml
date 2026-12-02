@@ -184,6 +184,11 @@
                         Text="Only Automatic and Manual startup types can be changed. The service is not started or stopped by this page."
                         Style="{StaticResource CaptionSecondaryTextBlockStyle}"
                         TextWrapping="Wrap" />
+                    <InfoBar x:Name="RevertInfoBar"
+                             Severity="Warning"
+                             Title="Some services were changed back"
+                             IsClosable="False"
+                             IsOpen="False" />
                     <CheckBox x:Name="ShowMicrosoftServicesCheckBox"
                               Content="Show Microsoft and read-only services"
                               IsChecked="{x:Bind ViewModel.ShowMicrosoftServices, Mode=TwoWay}"

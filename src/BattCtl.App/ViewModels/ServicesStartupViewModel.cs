@@ -96,8 +96,14 @@ public sealed class ServiceRow : ObservableObject
         ? "Automatic (delayed)"
         : Info.StartType.ToString();
 
+    // The owner is the app that ships the service, which is what a user
+    // recognizes ("Steam"), falling back to the publisher ("Valve Corporation").
+    private string OwnerText => Info.OwnerName.Length > 0 ? Info.OwnerName : Info.Publisher;
+
     public string DetailText =>
-        $"{Info.Publisher} · {Info.ServiceState} · {StartTypeText}";
+        OwnerText.Length > 0
+            ? $"{OwnerText} · {Info.ServiceState} · {StartTypeText}"
+            : $"{Info.ServiceState} · {StartTypeText}";
 
     public string ReadOnlyText =>
         Info.ReadOnlyReason is null ? string.Empty : $"Read-only: {Info.ReadOnlyReason}";
@@ -127,6 +133,7 @@ public sealed class ServicesStartupViewModel : ObservableObject, IDisposable
     private readonly WindowsManagementService _management;
     private readonly DispatcherQueue _dispatcher;
     private readonly CancellationTokenSource _disposal = new();
+    private readonly ServiceIntentStore _intents = new();
 
     public ObservableCollection<TaskRow> Tasks { get; } = new();
     public ObservableCollection<StartupAppRow> StartupApps { get; } = new();
@@ -143,6 +150,15 @@ public sealed class ServicesStartupViewModel : ObservableObject, IDisposable
     public bool TasksEmpty => TasksLoaded && !TasksFailed && Tasks.Count == 0;
     public bool StartupAppsEmpty => StartupAppsLoaded && !StartupAppsFailed && StartupApps.Count == 0;
     public bool ServicesEmpty => ServicesLoaded && !ServicesFailed && Services.Count == 0;
+
+    // Services the user changed that no longer hold the requested start type,
+    // with the app that ships them named so the cause is obvious.
+    private IReadOnlyList<string> _revertedServices = Array.Empty<string>();
+    public bool HasRevertedServices => _revertedServices.Count > 0;
+    public string RevertedSummary => _revertedServices.Count == 0
+        ? string.Empty
+        : $"Other programs changed {_revertedServices.Count} of these services back: "
+          + string.Join("; ", _revertedServices) + ".";
 
     private bool _isLoading;
     public bool IsLoading
@@ -509,6 +525,42 @@ public sealed class ServicesStartupViewModel : ObservableObject, IDisposable
         {
             Services.Add(new ServiceRow(info) { IsPending = IsPending(info.Name) });
         }
+
+        UpdateRevertedServices(source);
+        RaisePropertyChanged(nameof(HasRevertedServices));
+        RaisePropertyChanged(nameof(RevertedSummary));
+    }
+
+    // Compares what the user last asked for with what the service reports now.
+    // A mismatch means another program rewrote the start type after BattCtl
+    // changed it; the owning app is named so the cause is not a mystery.
+    private void UpdateRevertedServices(IReadOnlyList<WindowsServiceInfo> source)
+    {
+        var reverted = new List<string>();
+        foreach (var info in source)
+        {
+            if (info.StartType is not (ServiceStartType.Automatic or ServiceStartType.Manual))
+            {
+                continue;
+            }
+
+            if (!_intents.Intents.TryGetValue(info.Name, out var intent))
+            {
+                continue;
+            }
+
+            var actual = info.StartType.ToString();
+            if (string.Equals(intent.Target, actual, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var owner = info.OwnerName.Length > 0 ? info.OwnerName : info.Publisher;
+            var ownerText = owner.Length > 0 ? $" by {owner}" : string.Empty;
+            reverted.Add($"{info.DisplayName} is {actual} again{ownerText} (you set {intent.Target})");
+        }
+
+        _revertedServices = reverted;
     }
 
     private IReadOnlyList<WindowsServiceInfo>? _unfilteredServices;
@@ -759,6 +811,9 @@ public sealed class ServicesStartupViewModel : ObservableObject, IDisposable
             var confirmed = Services.FirstOrDefault(r => r.Id == service.Name)?.Info;
             if (confirmed is { StartType: var actual } && actual == target)
             {
+                // Remember the request so a later refresh can explain a value
+                // that another program has already put back.
+                _intents.Record(service.Name, actual);
                 SetOutcome(
                     $"The {service.DisplayName} startup type is now {TargetText(target)}.",
                     error: false);

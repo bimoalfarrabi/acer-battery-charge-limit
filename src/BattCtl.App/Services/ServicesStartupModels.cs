@@ -67,6 +67,7 @@ public sealed record WindowsServiceInfo(
     string DisplayName,
     string Description,
     string Publisher,
+    string OwnerName,
     string ExecutablePath,
     ServiceStartType StartType,
     bool IsDelayedAutoStart,

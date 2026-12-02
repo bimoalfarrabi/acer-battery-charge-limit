@@ -428,6 +428,7 @@ public sealed class WindowsManagementService
                 DisplayName: displayName,
                 Description: string.Empty,
                 Publisher: string.Empty,
+                OwnerName: string.Empty,
                 ExecutablePath: string.Empty,
                 StartType: ServiceStartType.Unknown,
                 IsDelayedAutoStart: false,
@@ -448,6 +449,7 @@ public sealed class WindowsManagementService
                     DisplayName: displayName,
                     Description: string.Empty,
                     Publisher: string.Empty,
+                    OwnerName: string.Empty,
                     ExecutablePath: string.Empty,
                     StartType: ServiceStartType.Unknown,
                     IsDelayedAutoStart: false,
@@ -480,7 +482,7 @@ public sealed class WindowsManagementService
                 ? Environment.ExpandEnvironmentVariables(Marshal.PtrToStringUni(configured.lpBinaryPathName) ?? string.Empty).Trim()
                 : string.Empty;
             var executablePath = ExtractExecutablePath(image);
-            var publisher = GetPublisher(executablePath);
+            var (publisher, ownerName) = GetFileIdentity(executablePath);
             var startType = configured.dwStartType switch
             {
                 0 => ServiceStartType.Boot,
@@ -512,6 +514,7 @@ public sealed class WindowsManagementService
                 DisplayName: displayName,
                 Description: description,
                 Publisher: publisher,
+                OwnerName: ownerName,
                 ExecutablePath: executablePath,
                 StartType: startType,
                 IsDelayedAutoStart: delayed,
@@ -897,21 +900,36 @@ public sealed class WindowsManagementService
         return fallback;
     }
 
-    private static string GetPublisher(string executablePath)
+    private static (string Publisher, string Owner) GetFileIdentity(string executablePath)
     {
         try
         {
             if (executablePath.Length > 0 && File.Exists(executablePath))
             {
                 var version = FileVersionInfo.GetVersionInfo(executablePath);
-                return version.CompanyName?.Trim() ?? string.Empty;
+                var publisher = version.CompanyName?.Trim() ?? string.Empty;
+                var owner = version.FileDescription?.Trim() ?? string.Empty;
+                if (owner.Length == 0)
+                {
+                    owner = version.ProductName?.Trim() ?? string.Empty;
+                }
+
+                // svchost-hosted services report the generic host description,
+                // which names nothing useful; let the publisher speak instead.
+                if (owner.Contains("Host Process for Windows Services", StringComparison.OrdinalIgnoreCase)
+                    || owner.Contains("Service Host Process", StringComparison.OrdinalIgnoreCase))
+                {
+                    owner = string.Empty;
+                }
+
+                return (publisher, owner);
             }
         }
         catch (Exception exception) when (exception is FileNotFoundException or IOException or ArgumentException)
         {
         }
 
-        return string.Empty;
+        return (string.Empty, string.Empty);
     }
 
     private static (string Target, string Arguments) ResolveShellLink(string linkPath)
