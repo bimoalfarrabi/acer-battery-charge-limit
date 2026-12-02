@@ -133,7 +133,12 @@ public sealed class ServicesStartupViewModel : ObservableObject, IDisposable
     public ObservableCollection<ServiceRow> Services { get; } = new();
 
     public bool AnyGroupLoaded => TasksLoaded || StartupAppsLoaded || ServicesLoaded;
-    public bool AnyGroupLoadedNot => !AnyGroupLoaded;
+
+    // The loading caption shows only until the first group read completes. It
+    // keys off IsLoading rather than "some group succeeded" so it disappears
+    // even when every group failed; otherwise a failed refresh would leave the
+    // caption on screen forever.
+    public bool IsInitialLoading => IsLoading && !AnyGroupLoaded;
 
     public bool TasksEmpty => TasksLoaded && !TasksFailed && Tasks.Count == 0;
     public bool StartupAppsEmpty => StartupAppsLoaded && !StartupAppsFailed && StartupApps.Count == 0;
@@ -143,7 +148,13 @@ public sealed class ServicesStartupViewModel : ObservableObject, IDisposable
     public bool IsLoading
     {
         get => _isLoading;
-        private set => SetProperty(ref _isLoading, value);
+        private set
+        {
+            if (SetProperty(ref _isLoading, value))
+            {
+                RaisePropertyChanged(nameof(IsInitialLoading));
+            }
+        }
     }
 
     // Per-group read state. A failed group keeps its previous rows and shows
@@ -190,21 +201,39 @@ public sealed class ServicesStartupViewModel : ObservableObject, IDisposable
     public bool TasksLoaded
     {
         get => _tasksLoaded;
-        private set => SetProperty(ref _tasksLoaded, value);
+        private set
+        {
+            if (SetProperty(ref _tasksLoaded, value))
+            {
+                RaisePropertyChanged(nameof(IsInitialLoading));
+            }
+        }
     }
 
     private bool _startupAppsLoaded;
     public bool StartupAppsLoaded
     {
         get => _startupAppsLoaded;
-        private set => SetProperty(ref _startupAppsLoaded, value);
+        private set
+        {
+            if (SetProperty(ref _startupAppsLoaded, value))
+            {
+                RaisePropertyChanged(nameof(IsInitialLoading));
+            }
+        }
     }
 
     private bool _servicesLoaded;
     public bool ServicesLoaded
     {
         get => _servicesLoaded;
-        private set => SetProperty(ref _servicesLoaded, value);
+        private set
+        {
+            if (SetProperty(ref _servicesLoaded, value))
+            {
+                RaisePropertyChanged(nameof(IsInitialLoading));
+            }
+        }
     }
 
     private bool _hasOutcomeMessage;

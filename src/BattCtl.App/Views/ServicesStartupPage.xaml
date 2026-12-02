@@ -35,7 +35,7 @@
                 <TextBlock x:Name="ManagementLoadingText"
                            Text="Loading background tasks and Windows settings..."
                            Style="{StaticResource CaptionSecondaryTextBlockStyle}"
-                           Visibility="{x:Bind ViewModel.AnyGroupLoadedNot, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                           Visibility="{x:Bind ViewModel.IsInitialLoading, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
                 <InfoBar x:Name="ManagementInfoBar"
                          IsClosable="True"
                          Closed="ManagementInfoBar_Closed" />
