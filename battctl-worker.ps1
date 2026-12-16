@@ -198,8 +198,8 @@ function Get-GamingDesiredSnapshot {
     $desired.desiredAcMode = $acMode
     $desired.desiredDcMode = $dcMode
     foreach ($fanEntry in @(
-        @{ Fan = $acFan; Kind = 'auto'; CpuKey = 'desiredAcFanCpu'; GpuKey = 'desiredAcFanGpu' },
-        @{ Fan = $dcFan; Kind = 'auto'; CpuKey = 'desiredDcFanCpu'; GpuKey = 'desiredDcFanGpu' })) {
+        @{ Fan = $acFan; Kind = 'desiredAcFan'; CpuKey = 'desiredAcFanCpu'; GpuKey = 'desiredAcFanGpu' },
+        @{ Fan = $dcFan; Kind = 'desiredDcFan'; CpuKey = 'desiredDcFanCpu'; GpuKey = 'desiredDcFanGpu' })) {
         if ($null -eq $fanEntry.Fan) { continue }
         $fanCustomMatch = [regex]::Match($fanEntry.Fan, '^custom:(\d+):(\d+)$')
         if ($fanCustomMatch.Success) {
