@@ -25,6 +25,9 @@ public sealed class Snapshot
     [JsonPropertyName("gpu")]
     public GpuInfo? Gpu { get; set; }
 
+    [JsonPropertyName("gaming")]
+    public GamingInfo? Gaming { get; set; }
+
     [JsonPropertyName("restoreLog")]
     public List<RestoreLogEntry>? RestoreLog { get; set; }
 
@@ -105,6 +108,55 @@ public sealed class GpuInfo
 
     [JsonPropertyName("problemCode")]
     public int? ProblemCode { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+}
+
+// Mirrors the worker's "gaming" snapshot object (NitroSense bridge: power
+// mode, fan control, temperatures). Null means unknown for every field; an
+// unreadable firmware interface must never be read as "off" or "0", so
+// nothing here coerces to a default.
+public sealed class GamingInfo
+{
+    [JsonPropertyName("present")]
+    public bool? Present { get; set; }
+
+    [JsonPropertyName("powerMode")]
+    public string? PowerMode { get; set; }
+
+    [JsonPropertyName("batteryBoost")]
+    public bool? BatteryBoost { get; set; }
+
+    [JsonPropertyName("cpuTempC")]
+    public int? CpuTempC { get; set; }
+
+    [JsonPropertyName("gpuTempC")]
+    public int? GpuTempC { get; set; }
+
+    [JsonPropertyName("systemTempC")]
+    public int? SystemTempC { get; set; }
+
+    [JsonPropertyName("cpuFanRpm")]
+    public int? CpuFanRpm { get; set; }
+
+    [JsonPropertyName("gpuFanRpm")]
+    public int? GpuFanRpm { get; set; }
+
+    [JsonPropertyName("cpuFanMode")]
+    public string? CpuFanMode { get; set; }
+
+    [JsonPropertyName("gpuFanMode")]
+    public string? GpuFanMode { get; set; }
+
+    [JsonPropertyName("cpuFanPercent")]
+    public int? CpuFanPercent { get; set; }
+
+    [JsonPropertyName("gpuFanPercent")]
+    public int? GpuFanPercent { get; set; }
+
+    [JsonPropertyName("coolBoost")]
+    public bool? CoolBoost { get; set; }
 
     [JsonPropertyName("error")]
     public string? Error { get; set; }

@@ -37,6 +37,19 @@ public sealed class MainViewModel : ObservableObject
     private string? _reapplyMessage;
     private bool _reapplySucceeded;
 
+    // Gaming (NitroSense bridge) card state. Mirrors the GPU pending/message
+    // pattern: an optimistic display value while a request is in flight, a
+    // non-blocking message once it settles.
+    private string? _pendingPowerMode;
+    private string? _pendingFanMode;
+    private bool _gamingPowerModePending;
+    private bool _gamingFanModePending;
+    private bool _gamingCustomFanPending;
+    private string? _gamingMessage;
+    private bool _gamingMessageIsError;
+    private int _cpuFanPercentInput = 50;
+    private int _gpuFanPercentInput = 50;
+
     // Calibration card state. _calibrationPending covers both directions of a
     // round trip; _calibrationStopInFlight guards Stop's reentry separately,
     // because a second Stop while the first is awaiting the worker must not
@@ -605,6 +618,334 @@ public sealed class MainViewModel : ObservableObject
             _pendingGpuTarget = null;
             RaiseAllPropertiesChanged();
         }
+    }
+
+    // ---- Gaming (NitroSense bridge) ---------------------------------------
+    //
+    // The firmware interface exposes one power mode and one fan policy shared
+    // by both the CPU and GPU fan (the UI it replaces has a single control for
+    // both), plus read-only temperature/RPM telemetry and two read-only
+    // switches (battery boost, CoolBoost). Optimistic display + pending flag,
+    // same shape as the charge limit and GPU cards above.
+
+    public bool GamingPresent => _snapshot?.Gaming?.Present == true;
+
+    public bool GamingHasError => _snapshot?.Gaming?.Error is not null;
+
+    public string GamingErrorText => _snapshot?.Gaming?.Error ?? string.Empty;
+
+    // Whether any gaming control may be interacted with: present and no
+    // reported firmware error. Per-group enabled properties below layer the
+    // pending/selection checks on top of this.
+    private bool GamingControlsEnabled => GamingPresent && !GamingHasError;
+
+    public bool IsPowerModePending => _gamingPowerModePending;
+
+    public bool IsFanModePending => _gamingFanModePending;
+
+    public bool IsCustomFanPending => _gamingCustomFanPending;
+
+    // The user's optimistic choice while pending, otherwise the confirmed mode.
+    public string? PowerModeDisplayValue => _pendingPowerMode ?? _snapshot?.Gaming?.PowerMode;
+
+    // Local "Custom" selection (unlocks the sliders before any command is
+    // sent) wins over a pending Auto/Max request, which wins over the
+    // confirmed firmware state.
+    public string? FanModeDisplayValue => _fanModeOverride ?? _pendingFanMode ?? MergedFanMode;
+
+    // The worker reports one fan mode per channel (cpuFanMode, gpuFanMode);
+    // the UI shows one combined mode. Every write here sets both at once, so
+    // they should always agree. If they disagree (set from elsewhere, such as
+    // the CLI), the UI shows unknown rather than picking a side.
+    private string? MergedFanMode
+    {
+        get
+        {
+            var gaming = _snapshot?.Gaming;
+            if (gaming is null)
+            {
+                return null;
+            }
+
+            return gaming.CpuFanMode == gaming.GpuFanMode ? gaming.CpuFanMode : null;
+        }
+    }
+
+    public bool PowerModeControlsEnabled => GamingControlsEnabled && !IsPowerModePending;
+
+    public bool FanModeControlsEnabled => GamingControlsEnabled && !IsFanModePending;
+
+    public bool CustomFanControlsEnabled =>
+        FanModeControlsEnabled && FanModeDisplayValue == "custom" && !IsCustomFanPending;
+
+    public bool IsPowerModeQuiet => PowerModeDisplayValue == "quiet";
+    public bool IsPowerModeDefault => PowerModeDisplayValue == "default";
+    public bool IsPowerModeExtreme => PowerModeDisplayValue == "extreme";
+    public bool IsFanModeAuto => FanModeDisplayValue == "auto";
+    public bool IsFanModeMax => FanModeDisplayValue == "max";
+    public bool IsFanModeCustom => FanModeDisplayValue == "custom";
+
+    public string PowerModeText => PowerModeDisplayValue switch
+    {
+        "quiet" => "Quiet",
+        "default" => "Default",
+        "extreme" => "Extreme",
+        _ => UnknownValue
+    };
+
+    public string FanModeText => FanModeDisplayValue switch
+    {
+        "auto" => "Auto",
+        "max" => "Max",
+        "custom" => "Custom",
+        _ => UnknownValue
+    };
+
+    // The slider inputs track the confirmed percent until the user drags
+    // them; the page's code-behind owns the live drag value and calls
+    // RequestCustomFanAsync with the final numbers on Apply.
+    public int CpuFanPercentInput
+    {
+        get => _cpuFanPercentInput;
+        set => SetProperty(ref _cpuFanPercentInput, Math.Clamp(value, 20, 100));
+    }
+
+    public int GpuFanPercentInput
+    {
+        get => _gpuFanPercentInput;
+        set => SetProperty(ref _gpuFanPercentInput, Math.Clamp(value, 20, 100));
+    }
+
+    public string CpuTempText => _snapshot?.Gaming?.CpuTempC is int c ? $"{c}\u00B0C" : UnknownValue;
+    public string GpuTempText => _snapshot?.Gaming?.GpuTempC is int g ? $"{g}\u00B0C" : UnknownValue;
+    public string SystemTempText => _snapshot?.Gaming?.SystemTempC is int s ? $"{s}\u00B0C" : UnknownValue;
+    public string CpuFanRpmText => _snapshot?.Gaming?.CpuFanRpm is int rpm ? $"{rpm:N0} RPM" : UnknownValue;
+    public string GpuFanRpmText => _snapshot?.Gaming?.GpuFanRpm is int rpm ? $"{rpm:N0} RPM" : UnknownValue;
+    public string CpuFanPercentText => _snapshot?.Gaming?.CpuFanPercent is int p ? $"{p}%" : UnknownValue;
+    public string GpuFanPercentText => _snapshot?.Gaming?.GpuFanPercent is int p ? $"{p}%" : UnknownValue;
+
+    public string BatteryBoostText => _snapshot?.Gaming?.BatteryBoost switch
+    {
+        true => "On",
+        false => "Off",
+        null => UnknownValue
+    };
+
+    public string CoolBoostText => _snapshot?.Gaming?.CoolBoost switch
+    {
+        true => "On",
+        false => "Off",
+        null => UnknownValue
+    };
+
+    public string? GamingMessage
+    {
+        get => _gamingMessage;
+        private set
+        {
+            if (SetProperty(ref _gamingMessage, value))
+            {
+                RaisePropertyChanged(nameof(HasGamingMessage));
+            }
+        }
+    }
+
+    public bool HasGamingMessage => _gamingMessage is not null;
+
+    public bool GamingMessageIsError
+    {
+        get => _gamingMessageIsError;
+        private set => SetProperty(ref _gamingMessageIsError, value);
+    }
+
+    public void DismissGamingMessage() => GamingMessage = null;
+
+    // A guard refusal is the safety design working, not a failure, so it is a
+    // warning carrying the worker's own words (same contract as the GPU card).
+    public async Task RequestPowerModeAsync(string mode)
+    {
+        if (mode is not ("quiet" or "default" or "extreme"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "Mode must be quiet, default, or extreme.");
+        }
+
+        if (_gamingPowerModePending || mode == _snapshot?.Gaming?.PowerMode)
+        {
+            return;
+        }
+
+        _pendingPowerMode = mode;
+        _gamingPowerModePending = true;
+        GamingMessage = null;
+        RaiseAllPropertiesChanged();
+
+        try
+        {
+            await _client.SendCommandAsync($"gaming:mode:{mode}", _shutdownTokenSource.Token);
+            var snapshot = await _client.GetSnapshotAsync(_shutdownTokenSource.Token);
+            ApplySnapshot(snapshot, persist: true);
+
+            GamingMessageIsError = false;
+            GamingMessage = snapshot.Gaming?.PowerMode == mode ? null : ConfirmationPendingMessage;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (BattCtlException exception) when (exception.Error == BattCtlError.GamingRefused)
+        {
+            GamingMessageIsError = false;
+            GamingMessage = exception.Message;
+        }
+        catch (BattCtlException exception)
+        {
+            GamingMessageIsError = true;
+            GamingMessage = FriendlyGamingMessage(exception);
+        }
+        finally
+        {
+            _pendingPowerMode = null;
+            _gamingPowerModePending = false;
+            RaiseAllPropertiesChanged();
+        }
+    }
+
+    public async Task RequestFanModeAsync(string mode)
+    {
+        if (mode is not ("auto" or "max" or "custom"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "Mode must be auto, max, or custom.");
+        }
+
+        // Custom has no single-command firmware state of its own: selecting it
+        // only unlocks the sliders locally. The actual custom percents go out
+        // through RequestCustomFanAsync on Apply, so nothing is sent here.
+        if (mode == "custom")
+        {
+            if (_fanModeOverride != "custom")
+            {
+                _fanModeOverride = "custom";
+                RaiseAllPropertiesChanged();
+            }
+            return;
+        }
+
+        if (_gamingFanModePending || mode == FanModeDisplayValue)
+        {
+            return;
+        }
+
+        _fanModeOverride = null;
+        _pendingFanMode = mode;
+        _gamingFanModePending = true;
+        GamingMessage = null;
+        RaiseAllPropertiesChanged();
+
+        try
+        {
+            await _client.SendCommandAsync(mode == "auto" ? "gaming:fan:auto" : "gaming:fan:max", _shutdownTokenSource.Token);
+            var snapshot = await _client.GetSnapshotAsync(_shutdownTokenSource.Token);
+            ApplySnapshot(snapshot, persist: true);
+
+            var confirmedMode = snapshot.Gaming?.CpuFanMode == snapshot.Gaming?.GpuFanMode
+                ? snapshot.Gaming?.CpuFanMode
+                : null;
+            GamingMessageIsError = false;
+            GamingMessage = confirmedMode == mode ? null : ConfirmationPendingMessage;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (BattCtlException exception) when (exception.Error == BattCtlError.GamingRefused)
+        {
+            GamingMessageIsError = false;
+            GamingMessage = exception.Message;
+        }
+        catch (BattCtlException exception)
+        {
+            GamingMessageIsError = true;
+            GamingMessage = FriendlyGamingMessage(exception);
+        }
+        finally
+        {
+            _pendingFanMode = null;
+            _gamingFanModePending = false;
+            RaiseAllPropertiesChanged();
+        }
+    }
+
+    public async Task RequestCustomFanAsync(int cpuPercent, int gpuPercent)
+    {
+        var cpu = Math.Clamp(cpuPercent, 20, 100);
+        var gpu = Math.Clamp(gpuPercent, 20, 100);
+
+        if (_gamingCustomFanPending)
+        {
+            return;
+        }
+
+        _gamingCustomFanPending = true;
+        GamingMessage = null;
+        RaiseAllPropertiesChanged();
+
+        try
+        {
+            await _client.SendCommandAsync($"gaming:fan:custom:{cpu}:{gpu}", _shutdownTokenSource.Token);
+            var snapshot = await _client.GetSnapshotAsync(_shutdownTokenSource.Token);
+            ApplySnapshot(snapshot, persist: true);
+
+            var confirmed = snapshot.Gaming?.CpuFanPercent == cpu && snapshot.Gaming?.GpuFanPercent == gpu
+                && snapshot.Gaming?.CpuFanMode == "custom" && snapshot.Gaming?.GpuFanMode == "custom";
+            GamingMessageIsError = false;
+            GamingMessage = confirmed ? null : ConfirmationPendingMessage;
+            if (confirmed)
+            {
+                // The confirmed snapshot now carries "custom" on its own; the
+                // local override has done its job and would otherwise mask a
+                // later externally-set mode.
+                _fanModeOverride = null;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (BattCtlException exception) when (exception.Error == BattCtlError.GamingRefused)
+        {
+            GamingMessageIsError = false;
+            GamingMessage = exception.Message;
+        }
+        catch (BattCtlException exception)
+        {
+            GamingMessageIsError = true;
+            GamingMessage = FriendlyGamingMessage(exception);
+        }
+        finally
+        {
+            _gamingCustomFanPending = false;
+            RaiseAllPropertiesChanged();
+        }
+    }
+
+    // Local-only override for the fan mode group: lets the user select
+    // "Custom" to unlock the sliders before any command is sent, without
+    // inventing a firmware state. Cleared by picking Auto/Max or by a
+    // confirmed custom apply.
+    private string? _fanModeOverride;
+
+    private const string ConfirmationPendingMessage =
+        "The change was sent, but the worker did not confirm it. The control shows the last confirmed state.";
+
+    private static string FriendlyGamingMessage(BattCtlException exception)
+    {
+        return exception.Error switch
+        {
+            BattCtlError.Unsupported => "This firmware does not expose the gaming controls.",
+            BattCtlError.NotInstalled => "The BattCtl service is not installed on this machine.",
+            BattCtlError.TaskStartFailed => "The BattCtl scheduled task could not be started.",
+            BattCtlError.Timeout => "The BattCtl service did not answer in time.",
+            BattCtlError.ProviderFailure => "The gaming firmware interface returned an error.",
+            BattCtlError.MailboxBusy => "BattCtl is busy with another request; try again in a moment.",
+            _ => exception.Message
+        };
     }
 
     // ---- Settings ---------------------------------------------------------

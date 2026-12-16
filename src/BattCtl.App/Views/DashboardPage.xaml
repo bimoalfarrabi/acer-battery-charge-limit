@@ -152,6 +152,30 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Performance: compact pointer to the Performance page.
+                     Power mode + fan mode only; the page itself holds the
+                     temperature/RPM detail and the actual controls. -->
+                <Border Style="{StaticResource CardBorderStyle}"
+                        Visibility="{x:Bind ViewModel.GamingPresent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Padding="0,0,16,0">
+                            <TextBlock Text="Performance"
+                                       Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                            <TextBlock x:Name="PerformanceSummary"
+                                       Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                       TextWrapping="Wrap" />
+                        </StackPanel>
+                        <Button Grid.Column="1"
+                                Content="Open"
+                                VerticalAlignment="Center"
+                                Click="OpenPerformance_Click" />
+                    </Grid>
+                </Border>
+
                 <!-- At a glance -->
                 <Grid ColumnSpacing="12">
                     <Grid.ColumnDefinitions>

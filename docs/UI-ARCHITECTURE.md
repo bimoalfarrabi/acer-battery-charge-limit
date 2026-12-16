@@ -24,7 +24,8 @@ root\WMI:BatteryControl + root\WMI:Battery* telemetry
 ```
 
 The CLI (`battctl.ps1` / `battctl.cmd`) stays byte-compatible. The UI adds the
-`snapshot` and `gpu:*` worker commands and does not change any existing one. The
+`snapshot`, `gpu:*` and `gaming:*` worker commands and does not change any
+existing one. The
 history sampler adds a direct-mode `sample` command; it is never part of the
 mailbox.
 
@@ -39,7 +40,12 @@ mailbox.
 `nonce` matches `^[0-9A-Za-z]{4,64}$`. `command` is one of
 `status`, `on`, `off`, `toggle`, `restore`, `snapshot`,
 `gpu:status`, `gpu:on`, `gpu:off`, `calibration:on`, `calibration:off`,
-`calibration:status`, plus the app-only management commands
+`calibration:status`,
+`gaming:status`, `gaming:mode:quiet`, `gaming:mode:default`,
+`gaming:mode:extreme`, `gaming:fan:auto`, `gaming:fan:max`,
+`gaming:fan:custom:<cpuPercent>:<gpuPercent>` (each percent an integer
+20..100; the CLI accepts the same single-token form and the worker
+re-validates it), plus the app-only management commands
 `task:enable:<name>`, `task:disable:<name>`, `service:auto:<id>` and
 `service:manual:<id>` (below).
 
@@ -70,10 +76,10 @@ Exit codes are unchanged from v1:
 |------|---------|
 | 0 | success |
 | 1 | WMI / provider failure |
-| 2 | `BatteryControl` instance absent (firmware has no charge limit); no NVIDIA dGPU found (`gpu:*`) |
+| 2 | `BatteryControl` instance absent (firmware has no charge limit); no NVIDIA dGPU found (`gpu:*`); no `AcerGamingFunction` instance (`gaming:*`) |
 | 3 | front end timed out waiting for the task |
 | 4 | bad request / mailbox or task missing |
-| 5 | refused by a GPU safety guard (`gpu:off` while the GPU drives a display, or with no other live adapter) |
+| 5 | refused by a safety guard (`gpu:off` while the GPU drives a display, or with no other live adapter; `gaming:mode:*` / `gaming:fan:*` while AC is not connected or a readable battery percent is below 40) |
 | 6 | refused by a calibration guard: a confirmed-active cycle, calibration not supported, or a refused precondition (AC offline, battery absent). An unknown/unreadable control state is not exit 6 — it is exit 1 |
 | 7 | management refused: the named task or service is unknown, denied, protected, unsupported, or its recovery precondition is missing. No write was attempted |
 
@@ -157,7 +163,7 @@ The UI parses line 2 and ignores the rest. Shape:
 
 ```json
 {
-  "schema": 4,
+  "schema": 5,
   "limitOn": true,
   "desired": true,
   "supported": true,
@@ -185,6 +191,22 @@ The UI parses line 2 and ignores the rest. Shape:
     "problemCode": 0,
     "error": null
   },
+  "gaming": {
+    "present": true,
+    "powerMode": "default",
+    "batteryBoost": true,
+    "cpuTempC": 57,
+    "gpuTempC": 42,
+    "systemTempC": 54,
+    "cpuFanRpm": 2205,
+    "gpuFanRpm": 2564,
+    "cpuFanMode": "auto",
+    "gpuFanMode": "auto",
+    "cpuFanPercent": 50,
+    "gpuFanPercent": 50,
+    "coolBoost": null,
+    "error": null
+  },
   "restoreLog": [
     { "at": "2026-10-30T07:03:06", "message": "restored desired state: ON  (charge limited to 80%)" }
   ],
@@ -205,6 +227,73 @@ boot-time disable is the one scenario that can leave the user with no screen,
 and the charge-limit restore must never gain that failure mode. `gpu:off` is
 refused (exit 5) when the NVIDIA adapter is driving a display or when no other
 adapter is; `gpu:on` never refuses.
+
+### Gaming (`AcerGamingFunction`, schema 5)
+
+The `gaming` object is additive since schema 5; old apps ignore it and new
+apps tolerate its absence. All 14 keys are always present; `null` means
+unknown and is never coerced to `false` or `0`:
+
+- `present` is `false` only when the `root\WMI:AcerGamingFunction` instance
+  itself is absent or unreachable. A failed individual read leaves its own
+  field `null` and the rest populated; `error` carries the failure text when
+  the gaming read as a whole could not be built. The UI distinguishes
+  `present: false` from an `error` string.
+- `powerMode` comes from `GetGamingMiscSetting(0x0B)`, byte 1 mapped
+  `0`→`quiet`, `1`→`default`, `4`→`extreme`; any other byte (including the
+  firmware enum's 2 Render / 3 Edit / 5 Turbo, which this model does not
+  expose) is `null`.
+- `batteryBoost` is bit 40 of the raw `GetGamingSysInfo(2)` word (`1` = on);
+  `null` when the read fails or its status byte is nonzero. There is no
+  `GetGamingBatteryBoost` method.
+- Temperatures and fan RPMs come from `GetGamingSysInfo` selectors
+  `0x0101` (CPU temp °C), `0x0201` (CPU fan RPM), `0x0301` (system temp °C),
+  `0x0601` (GPU fan RPM) and `0x0A01` (GPU temp °C), decoded as
+  `(word >> 8) & 0xFFFF` with status `word & 0xFF` (0 = ok).
+- `cpuFanMode` / `gpuFanMode` come from `GetGamingFanBehavior(9)` (CPU bits
+  `>>8 & 0x3`, GPU bits `>>14 & 0x3`): `1`→`auto`, `2`→`turbo`, `3`→`custom`.
+- `cpuFanPercent` / `gpuFanPercent` come from `GetGamingFanSpeed(1)` /
+  `GetGamingFanSpeed(4)`, same packed-word decoding.
+- `coolBoost` comes from `GetGamingMiscSetting(0x207)`, byte 1 only when it
+  is 0 or 1; the probe read `0xFF` there, so it stays `null` (unknown) until
+  a clean value appears. No CoolBoost write exists in this lane.
+- `GetGamingProfile(0)` is undecided and never used for writes.
+
+Gaming commands never touch `BatteryControl` and dispatch before its lookup,
+so they work (exit 2 when the gaming instance is absent) even in the degraded
+provider path; the snapshot likewise reads `gaming` independently, so a
+degraded snapshot still carries a real `gaming` object. Every gaming read
+and write holds the `Global\battctl-firmware` mutex
+(`Invoke-FirmwareLocked`), so it can never interleave with a
+`BatteryControl` read-modify-write.
+
+Writes always re-read: the worker writes, waits, then reads the same value
+back and verifies it. A mismatch is exit 1 with the actual firmware state in
+the message — success is never claimed on an unverified write.
+
+- `gaming:status` — one gaming snapshot, printed as a single line.
+- `gaming:mode:quiet|default|extreme` — `SetGamingMiscSetting((mode << 8) |
+  0x0B)`, then read-back of `GetGamingMiscSetting(0x0B)` must match.
+- `gaming:fan:auto` / `gaming:fan:max` — `SetGamingFanBehavior(9 |
+  (cpuMode << 16) | (gpuMode << 22))` for both fans (Auto = 1, Max/Turbo
+  = 2), then read-back of `GetGamingFanBehavior(9)` must show both modes.
+- `gaming:fan:custom:<cpuPercent>:<gpuPercent>` — each percent an integer in
+  20..100 (outside that range is exit 4, before any write). Order:
+  `SetGamingFanBehavior` (custom/custom), then `SetGamingFanSpeed` for CPU
+  (`(percent << 8) | 1`) and GPU (`(percent << 8) | 4`), then read-back of
+  both behavior and speeds. On a partial failure the worker reports exactly
+  what was verified and leaves the firmware as it stands — it does **not**
+  silently roll back (only in the failure message it states that no rollback
+  was attempted); the next explicit command is the recovery path.
+
+Safety guard (all gaming writes, before any `Set*` call): AC must be
+connected and, when a percent is readable, the battery must be at 40% or
+more — otherwise exit 5 with a `REFUSED: ...` message naming the missing
+condition. The guard reads `Get-BatteryTelemetry` (the same source as the
+snapshot); an unknown `powerOnline` refuses, an unknown percent does not.
+Gaming exit codes: 0 ok | 1 provider/WMI failure or read-back mismatch |
+2 `AcerGamingFunction` absent | 4 bad request (unknown mode, percent
+outside 20..100) | 5 refused by the power guard.
 
 ### Calibration
 
@@ -379,7 +468,7 @@ record per sample to `C:\ProgramData\battctl\history\battery-yyyyMMdd.jsonl`,
 keeps 90 days, and never touches the mailbox or `BatteryControl`. The app reads
 the files read-only through `Services/HistoryStore.cs`.
 
-- Record schema v1 is separate from snapshot schema 4: `v`, `t` (UTC), `pct`,
+- Record schema v1 is separate from snapshot schema 5: `v`, `t` (UTC), `pct`,
   `state`, `ac`, `rateMw`, `remMWh`, `fullMWh`, `designMWh`, `cycleCount`,
   `limitSet`.
 - `limitSet` comes from `desired.txt`; it means "the 80% limit was set", not a

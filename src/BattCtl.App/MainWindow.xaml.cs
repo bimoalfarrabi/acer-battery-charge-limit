@@ -110,6 +110,7 @@ public sealed partial class MainWindow : Window
                 {
                     "health" => typeof(HealthPage),
                     "history" => typeof(HistoryPage),
+                    "performance" => typeof(PerformancePage),
                     "settings" => typeof(SettingsPage),
                     "services" or "servicesstartup" => typeof(ServicesStartupPage),
                     _ => typeof(DashboardPage)
@@ -145,6 +146,7 @@ public sealed partial class MainWindow : Window
     {
         nameof(HealthPage) => "Health",
         nameof(HistoryPage) => "History",
+        nameof(PerformancePage) => "Performance",
         nameof(SettingsPage) => "Settings",
         nameof(ServicesStartupPage) => "ServicesStartup",
         _ => "Dashboard",
@@ -208,6 +210,7 @@ public sealed partial class MainWindow : Window
             "Dashboard" => typeof(DashboardPage),
             "Health" => typeof(HealthPage),
             "History" => typeof(HistoryPage),
+            "Performance" => typeof(PerformancePage),
             "Settings" => typeof(SettingsPage),
             "ServicesStartup" => typeof(ServicesStartupPage),
             _ => null

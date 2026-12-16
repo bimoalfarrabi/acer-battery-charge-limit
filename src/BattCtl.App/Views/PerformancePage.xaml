@@ -1,0 +1,194 @@
+<Page
+    x:Class="BattCtl.App.Views.PerformancePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Page.Resources>
+        <Style x:Key="DetailLabelStyle" TargetType="TextBlock" BasedOn="{StaticResource BodySecondaryTextBlockStyle}" />
+        <Style x:Key="DetailValueStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
+            <Setter Property="HorizontalAlignment" Value="Right" />
+            <Setter Property="Typography.NumeralAlignment" Value="Tabular" />
+        </Style>
+    </Page.Resources>
+
+    <ScrollViewer>
+        <StackPanel Padding="24" Spacing="20">
+
+            <TextBlock Text="Performance" Style="{ThemeResource TitleTextBlockStyle}" />
+
+            <!-- Not present: the firmware gaming interface was not found. No
+                 active controls shown, per the contract. -->
+            <Border Style="{StaticResource CardBorderStyle}"
+                    Visibility="{x:Bind ViewModel.GamingPresent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Invert}">
+                <StackPanel Spacing="6">
+                    <TextBlock Text="Not available" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                    <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                               TextWrapping="Wrap"
+                               Text="This machine's gaming firmware interface was not found, so power mode and fan controls are not available here." />
+                </StackPanel>
+            </Border>
+
+            <StackPanel Spacing="20"
+                        Visibility="{x:Bind ViewModel.GamingPresent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+
+                <!-- Firmware-reported error: small text, no controls disabled
+                     individually beyond what PowerModeControlsEnabled/
+                     FanModeControlsEnabled already gate. -->
+                <TextBlock x:Name="GamingErrorBlock"
+                           Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                           TextWrapping="Wrap"
+                           Visibility="{x:Bind ViewModel.GamingHasError, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+
+                <!-- Power mode -->
+                <Border Style="{StaticResource CardBorderStyle}">
+                    <StackPanel Spacing="10">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Power mode" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                            <ProgressRing Grid.Column="1"
+                                          Width="16" Height="16"
+                                          IsIndeterminate="True"
+                                          AutomationProperties.Name="Changing power mode"
+                                          Visibility="{x:Bind ViewModel.IsPowerModePending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                        </Grid>
+                        <RadioButtons x:Name="PowerModeButtons"
+                                      IsEnabled="{x:Bind ViewModel.PowerModeControlsEnabled, Mode=OneWay}"
+                                      SelectionChanged="PowerModeButtons_SelectionChanged">
+                            <RadioButton x:Name="PowerModeQuiet" Tag="quiet"
+                                         IsChecked="{x:Bind ViewModel.IsPowerModeQuiet, Mode=OneWay}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Quiet" Style="{ThemeResource BodyTextBlockStyle}" />
+                                    <TextBlock Text="Lower power and fan noise" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                                </StackPanel>
+                            </RadioButton>
+                            <RadioButton x:Name="PowerModeDefault" Tag="default"
+                                         IsChecked="{x:Bind ViewModel.IsPowerModeDefault, Mode=OneWay}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Default" Style="{ThemeResource BodyTextBlockStyle}" />
+                                    <TextBlock Text="Balanced performance" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                                </StackPanel>
+                            </RadioButton>
+                            <RadioButton x:Name="PowerModeExtreme" Tag="extreme"
+                                         IsChecked="{x:Bind ViewModel.IsPowerModeExtreme, Mode=OneWay}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Extreme" Style="{ThemeResource BodyTextBlockStyle}" />
+                                    <TextBlock Text="Maximum performance; loud" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                                </StackPanel>
+                            </RadioButton>
+                        </RadioButtons>
+                    </StackPanel>
+                </Border>
+
+                <!-- Fans -->
+                <Border Style="{StaticResource CardBorderStyle}">
+                    <StackPanel Spacing="10">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Fans" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                            <ProgressRing Grid.Column="1"
+                                          Width="16" Height="16"
+                                          IsIndeterminate="True"
+                                          AutomationProperties.Name="Changing fan mode"
+                                          Visibility="{x:Bind ViewModel.IsFanModePending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                        </Grid>
+                        <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                   TextWrapping="Wrap"
+                                   Text="CPU and GPU fans share one mode." />
+                        <RadioButtons x:Name="FanModeButtons"
+                                      IsEnabled="{x:Bind ViewModel.FanModeControlsEnabled, Mode=OneWay}"
+                                      SelectionChanged="FanModeButtons_SelectionChanged">
+                            <RadioButton x:Name="FanModeAuto" Content="Auto" Tag="auto"
+                                         IsChecked="{x:Bind ViewModel.IsFanModeAuto, Mode=OneWay}" />
+                            <RadioButton x:Name="FanModeMax" Content="Max" Tag="max"
+                                         IsChecked="{x:Bind ViewModel.IsFanModeMax, Mode=OneWay}" />
+                            <RadioButton x:Name="FanModeCustom" Content="Custom" Tag="custom"
+                                         IsChecked="{x:Bind ViewModel.IsFanModeCustom, Mode=OneWay}" />
+                        </RadioButtons>
+
+                        <StackPanel Spacing="10"
+                                    Visibility="{x:Bind ViewModel.IsFanModeCustom, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <StackPanel Spacing="2">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="CPU fan" Style="{StaticResource DetailLabelStyle}" />
+                                    <TextBlock Grid.Column="1" x:Name="CpuFanCurrentValue" Style="{StaticResource DetailValueStyle}" />
+                                </Grid>
+                                <Slider x:Name="CpuFanSlider"
+                                        Minimum="20" Maximum="100"
+                                        IsEnabled="{x:Bind ViewModel.CustomFanControlsEnabled, Mode=OneWay}"
+                                        Value="{x:Bind ViewModel.CpuFanPercentInput, Mode=TwoWay}" />
+                            </StackPanel>
+                            <StackPanel Spacing="2">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="GPU fan" Style="{StaticResource DetailLabelStyle}" />
+                                    <TextBlock Grid.Column="1" x:Name="GpuFanCurrentValue" Style="{StaticResource DetailValueStyle}" />
+                                </Grid>
+                                <Slider x:Name="GpuFanSlider"
+                                        Minimum="20" Maximum="100"
+                                        IsEnabled="{x:Bind ViewModel.CustomFanControlsEnabled, Mode=OneWay}"
+                                        Value="{x:Bind ViewModel.GpuFanPercentInput, Mode=TwoWay}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <Button Content="Apply"
+                                        IsEnabled="{x:Bind ViewModel.CustomFanControlsEnabled, Mode=OneWay}"
+                                        Click="ApplyCustomFan_Click" />
+                                <ProgressRing Width="16" Height="16"
+                                              IsIndeterminate="True"
+                                              AutomationProperties.Name="Applying custom fan percent"
+                                              Visibility="{x:Bind ViewModel.IsCustomFanPending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Monitoring -->
+                <Border Style="{StaticResource CardBorderStyle}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="Monitoring" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                        <Grid>
+                            <TextBlock Text="CPU temperature" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="CpuTempValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="GPU temperature" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="GpuTempValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="CPU fan" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="CpuFanDetailValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="GPU fan" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="GpuFanDetailValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="Battery boost" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="BatteryBoostValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="CoolBoost" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="CoolBoostValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <InfoBar x:Name="GamingInfoBar"
+                         IsClosable="True"
+                         Closed="GamingInfoBar_Closed" />
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

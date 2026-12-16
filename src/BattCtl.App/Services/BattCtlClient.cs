@@ -54,15 +54,38 @@ public sealed class BattCtlClient
 
     public async Task<BattCtlResult> SendCommandAsync(string command, CancellationToken cancellationToken)
     {
-        if (command is not ("on" or "off" or "toggle" or "status" or "gpu:status" or "gpu:on" or "gpu:off"
-            or "calibration:on" or "calibration:off" or "calibration:status"))
+        if (!IsKnownCommand(command))
         {
             throw new ArgumentOutOfRangeException(nameof(command), command,
-                "Command must be on, off, toggle, status, gpu:status, gpu:on, gpu:off, calibration:on, calibration:off, or calibration:status.");
+                "Command must be on, off, toggle, status, gpu:status, gpu:on, gpu:off, calibration:on, calibration:off, calibration:status, " +
+                "gaming:status, gaming:mode:quiet, gaming:mode:default, gaming:mode:extreme, gaming:fan:auto, gaming:fan:max, or gaming:fan:custom:<cpu>:<gpu>.");
         }
 
         var result = await ExecuteAsync(command, cancellationToken, allowSnapshotDegraded: false).ConfigureAwait(false);
         return new BattCtlResult(result.ExitCode, string.Join(Environment.NewLine, result.PayloadLines));
+    }
+
+    // gaming:fan:custom:<cpu>:<gpu> carries two validated percents (20..100);
+    // every other command is an exact literal match.
+    private static bool IsKnownCommand(string command)
+    {
+        if (command is "on" or "off" or "toggle" or "status" or "gpu:status" or "gpu:on" or "gpu:off"
+            or "calibration:on" or "calibration:off" or "calibration:status"
+            or "gaming:status" or "gaming:mode:quiet" or "gaming:mode:default" or "gaming:mode:extreme"
+            or "gaming:fan:auto" or "gaming:fan:max")
+        {
+            return true;
+        }
+
+        if (!command.StartsWith("gaming:fan:custom:", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var parts = command["gaming:fan:custom:".Length..].Split(':');
+        return parts.Length == 2
+            && int.TryParse(parts[0], out var cpu) && cpu is >= 20 and <= 100
+            && int.TryParse(parts[1], out var gpu) && gpu is >= 20 and <= 100;
     }
 
     // Services & Startup management (docs/SERVICES-STARTUP-SPEC.md). The
@@ -152,7 +175,7 @@ public sealed class BattCtlClient
                     var degradedButUsable = allowSnapshotDegraded && response.ExitCode is 1 or 2;
                     if (response.ExitCode != 0 && !degradedButUsable)
                     {
-                        throw CreateWorkerException(response.ExitCode, response.PayloadLines);
+                        throw CreateWorkerException(command, response.ExitCode, response.PayloadLines);
                     }
 
                     return response;
@@ -339,7 +362,7 @@ public sealed class BattCtlClient
         }
     }
 
-    private static BattCtlException CreateWorkerException(int exitCode, IReadOnlyList<string> payloadLines)
+    private static BattCtlException CreateWorkerException(string command, int exitCode, IReadOnlyList<string> payloadLines)
     {
         var message = string.Join(Environment.NewLine, payloadLines);
         var error = exitCode switch
@@ -348,7 +371,11 @@ public sealed class BattCtlClient
             2 => BattCtlError.Unsupported,
             3 => BattCtlError.Timeout,
             4 => BattCtlError.BadRequest,
-            5 => BattCtlError.GpuRefused,
+            // Exit 5 is a shared refusal-guard exit code: the worker denied the
+            // write for a safety reason (GPU driving a display, NitroSense
+            // interface busy or unsafe). The reason is distinguished by the
+            // command sent, never by the exit code alone.
+            5 => command.StartsWith("gaming:", StringComparison.Ordinal) ? BattCtlError.GamingRefused : BattCtlError.GpuRefused,
             // Refusal, not failure: the worker emits its own explanation (no
             // calibration bit, no battery, no charger, or a cycle already
             // blocking the request). The payload stays the message.
@@ -383,7 +410,11 @@ public enum BattCtlError
     CalibrationRefused,
     // Appended last for the same reason: the Services & Startup page's
     // management refusals (worker exit code 7).
-    ManagementRefused
+    ManagementRefused,
+    // Appended last: gaming:* commands refused by the worker's own safety
+    // guard (exit code 5, same code GPU refusals use; distinguished by
+    // command, see CreateWorkerException).
+    GamingRefused
 }
 
 public sealed class BattCtlException : Exception

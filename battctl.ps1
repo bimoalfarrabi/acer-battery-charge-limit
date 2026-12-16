@@ -12,10 +12,19 @@ param(
 )
 
 $Command = "$Command".ToLowerInvariant()
-if (@('status', 'on', 'off', 'toggle', 'gpu:status', 'gpu:on', 'gpu:off',
-        'calibration:status', 'calibration:off') -notcontains $Command) {
+# gaming:fan:custom:<cpu>:<gpu> carries two percents (20..100); the worker
+# re-validates the same range, this check only keeps obvious typos off the
+# mailbox. Every other command is an exact literal match.
+$gamingCustomMatch = [regex]::Match($Command, '^gaming:fan:custom:(\d{1,3}):(\d{1,3})$')
+$gamingCustomOk = $gamingCustomMatch.Success -and
+    [int]$gamingCustomMatch.Groups[1].Value -ge 20 -and [int]$gamingCustomMatch.Groups[1].Value -le 100 -and
+    [int]$gamingCustomMatch.Groups[2].Value -ge 20 -and [int]$gamingCustomMatch.Groups[2].Value -le 100
+if (-not $gamingCustomOk -and @('status', 'on', 'off', 'toggle', 'gpu:status', 'gpu:on', 'gpu:off',
+        'calibration:status', 'calibration:off',
+        'gaming:status', 'gaming:mode:quiet', 'gaming:mode:default', 'gaming:mode:extreme',
+        'gaming:fan:auto', 'gaming:fan:max') -notcontains $Command) {
     [Console]::Error.WriteLine("battctl: unknown command '$Command'.")
-    [Console]::Error.WriteLine('usage: battctl [status|on|off|toggle|gpu:status|gpu:on|gpu:off|calibration:status|calibration:off]')
+    [Console]::Error.WriteLine('usage: battctl [status|on|off|toggle|gpu:status|gpu:on|gpu:off|calibration:status|calibration:off|gaming:status|gaming:mode:quiet|gaming:mode:default|gaming:mode:extreme|gaming:fan:auto|gaming:fan:max|gaming:fan:custom:<cpu>:<gpu>]')
     exit 4
 }
 

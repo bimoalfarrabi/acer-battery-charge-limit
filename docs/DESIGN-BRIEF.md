@@ -117,8 +117,11 @@ Read `docs/winui3-research.md` for detail; these are settled, do not re-litigate
 
 ## Non-goals
 
-- No fan/performance controls. No WMI surface is verified for them and
-  guessing at NitroSense internals is how machines get bricked.
+- No fan-curve, overclock, or RGB controls. The fan/performance WMI
+  surface (`AcerGamingFunction`) is verified read-only on the AN515-57, but
+  fan tables, CPU/GPU overclock profiles, and keyboard lighting stay out
+  until each encoding is decoded and proven with read-back verification.
+  Simple fan Auto/Max/Custom percent and operation-mode controls are in.
 - No telemetry, no accounts, and no network except one thing: an opt-out
   update check to GitHub Releases, which sends the app version and carries
   nothing else beyond what TLS to github.com inherently exposes (the

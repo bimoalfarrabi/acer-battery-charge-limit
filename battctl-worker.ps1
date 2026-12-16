@@ -1,6 +1,8 @@
 param(
     [ValidateSet('', 'status', 'on', 'off', 'toggle', 'restore', 'snapshot', 'sample', 'recovery',
-        'gpu:status', 'gpu:on', 'gpu:off')]
+        'gpu:status', 'gpu:on', 'gpu:off',
+        'gaming:status', 'gaming:mode:quiet', 'gaming:mode:default', 'gaming:mode:extreme',
+        'gaming:fan:auto', 'gaming:fan:max', 'gaming:fan:custom:*')]
     [string]$Action = ''
 )
 
@@ -23,7 +25,10 @@ param(
         request.txt : "<nonce>|<command>"
                       command in {status,on,off,toggle,snapshot,calibration:on,
                                   calibration:off,calibration:status,
-                                  gpu:status,gpu:on,gpu:off}
+                                  gpu:status,gpu:on,gpu:off,
+                                  gaming:status,gaming:mode:quiet,gaming:mode:default,
+                                  gaming:mode:extreme,gaming:fan:auto,gaming:fan:max,
+                                  gaming:fan:custom:<cpuPercent>:<gpuPercent>}
                       plus the app-only management commands (never exposed by
                       battctl.ps1; see "Services & Startup" in the spec):
                                   task:enable:<BattCtl|BattCtlHistory|BattCtlResume>
@@ -31,8 +36,10 @@ param(
                                   service:<auto|manual>:<base64url service name>
         result.txt  : "<nonce>|<exitcode>" NL <message lines...>
 
-    Exit: 0 ok | 1 wmi/provider failure | 2 feature absent (or no NVIDIA dGPU for gpu:*)
-          | 4 bad request | 5 refused by a GPU safety guard (gpu:* commands)
+    Exit: 0 ok | 1 wmi/provider failure | 2 feature absent (or no NVIDIA dGPU for gpu:*;
+          or no AcerGamingFunction instance for gaming:*)
+          | 4 bad request | 5 refused by a safety guard (gpu:* display guard, or the
+            gaming:* AC/battery guard)
           | 6 refused while a battery calibration cycle is running
           | 7 management refused: the named task or service is unknown, denied,
             protected, unsupported, or its recovery precondition is missing;
@@ -44,13 +51,19 @@ param(
     task without UAC.
 
     Firmware access is serialized with the Global\battctl-firmware mutex
-    (Invoke-FirmwareLocked): every BatteryControl read-modify-write and the
+    (Invoke-FirmwareLocked): every BatteryControl read-modify-write, every
+    AcerGamingFunction gaming read/write, and the
     snapshot/status control read hold it, so a mailbox command and a direct
     boot/restore run can never interleave their read-modify-write pairs.
     Its bounded 10 s wait keeps every path inside the task's 60 s cap.
 
     Snapshot schema 4 adds a "calibration" object
     (supported / on / startedAt, startedAt always null in v1).
+
+    Snapshot schema 5 adds a "gaming" object
+    (present / powerMode / batteryBoost / cpuTempC / gpuTempC / systemTempC /
+    cpuFanRpm / gpuFanRpm / cpuFanMode / gpuFanMode / cpuFanPercent /
+    gpuFanPercent / coolBoost / error; null means unknown, never coerced).
 #>
 $ErrorActionPreference = 'Stop'
 
@@ -296,6 +309,484 @@ function Invoke-GpuSet([bool]$enable) {
 
 function Get-GpuSnapshotObject {
     return Get-GpuState
+}
+
+# ---------------- Gaming (AcerGamingFunction, root\WMI) ---------------------
+# NitroSense bridge for the AN515-57 (verified read-only by probe-acer-wmi.ps1
+# and by the NitroSense V31 decompilation; the FanControl.AcerNitro plugin for
+# the same model agrees on the write encodings). Every value below is decoded
+# from the packed 64-bit gmOutput word, and every gaming write is verified by
+# an immediate read-back: a write whose read-back does not match is an error
+# (exit 1), never a claimed success. $null means unknown everywhere; nothing
+# unknown is ever coerced to false or 0.
+#
+#   GetGamingSysInfo(selector)      value = (word >> 8) & 0xFFFF, status = word & 0xFF
+#     0x0101 CPU temp C, 0x0201 CPU fan RPM, 0x0301 system temp C,
+#     0x0601 GPU fan RPM, 0x0A01 GPU temp C,
+#     2      BatteryBoost: bit 40 of the RAW word is 1 -> boost on
+#   GetGamingFanSpeed(1|4)          CPU/GPU fan percent, same packed word
+#   GetGamingFanBehavior(9)         CPU mode = (word >> 8) & 0x3,
+#                                   GPU mode = (word >> 14) & 0x3
+#                                   (1 Auto, 2 Turbo/Max, 3 Custom)
+#   GetGamingMiscSetting(0x0B)      operation mode byte = (word >> 8) & 0xFF
+#                                   (0 Quiet, 1 Default, 4 Extreme; the enum's
+#                                   2/3/5 are never exposed for this model)
+#   GetGamingMiscSetting(0x207)     CoolBoost candidate: byte (word >> 8) & 0xFF,
+#                                   only 0/1 decode to a bool; anything else
+#                                   (the probe saw 0xFF) stays $null. No write.
+#
+# Writes (gmInput is uint64; the status byte of gmOutput must be 0):
+#   SetGamingMiscSetting((mode << 8) | 0x0B)
+#   SetGamingFanBehavior(9 | (cpuMode << 16) | (gpuMode << 22))
+#   SetGamingFanSpeed((percent << 8) | fanId)   fanId CPU=1, GPU=4
+# GetGamingProfile(0) is not decoded and is never written.
+
+$script:AcerGamingInstance = $null
+$script:AcerGamingInstanceLoaded = $false
+
+function Get-AcerGamingInstance {
+    # One cached instance per worker run. $null means the class/instance is
+    # absent (or unreachable) on this machine: snapshot reports present=false
+    # and gaming commands exit 2. Callers that must tell "absent" from "read
+    # failed" use an explicit getter call, which still throws on failure.
+    if ($script:AcerGamingInstanceLoaded) { return $script:AcerGamingInstance }
+    $script:AcerGamingInstanceLoaded = $true
+    try {
+        $instance = Get-WmiObject -Namespace root\wmi -Class AcerGamingFunction -ErrorAction Stop |
+            Select-Object -First 1
+    } catch { $instance = $null }
+    $script:AcerGamingInstance = $instance
+    return $instance
+}
+
+function ConvertTo-GamingUInt64($Value) {
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [string]) {
+        $text = $Value.Trim()
+        if ($text -match '^0[xX]([0-9a-fA-F]+)$') {
+            try { return [Convert]::ToUInt64($Matches[1], 16) } catch { return $null }
+        }
+        if ($text -match '^-?\d+$') {
+            try { return [uint64]$text } catch { return $null }
+        }
+        return $null
+    }
+    try { return [uint64]$Value } catch { return $null }
+}
+
+function Invoke-AcerGamingGet {
+    param(
+        [Parameter(Mandatory = $true)][string]$MethodName,
+        [Parameter(Mandatory = $true)][uint32]$Selector
+    )
+    # Returns the uint64 gmOutput word. Throws when the instance is absent or
+    # the call fails, so callers fail closed instead of reading a default.
+    # The uint32 -> int32 fallback mirrors probe-acer-wmi.ps1: some provider
+    # builds reject the unsigned selector type.
+    $instance = Get-AcerGamingInstance
+    if ($null -eq $instance) { throw 'AcerGamingFunction instance not found.' }
+    $u32Message = $null
+    try {
+        $result = $instance.$MethodName([uint32]$Selector)
+    } catch {
+        $u32Message = $_.Exception.Message
+        $result = $null
+    }
+    if ($null -eq $result) {
+        try {
+            $result = $instance.$MethodName([int32]$Selector)
+        } catch {
+            throw ('{0} failed (uint32: {1}; int32: {2})' -f $MethodName, $u32Message, $_.Exception.Message)
+        }
+    }
+    if ($null -eq $result) { throw ('{0} returned no result.' -f $MethodName) }
+    $word = $null
+    try { $word = ConvertTo-GamingUInt64 $result.gmOutput } catch { $word = $null }
+    if ($null -eq $word) {
+        # Some bindings surface the word under a different out-parameter name;
+        # accept any single 64-bit-looking property before giving up.
+        foreach ($property in $result.PSObject.Properties) {
+            if ($property.Name -like 'PS*') { continue }
+            $candidate = ConvertTo-GamingUInt64 $property.Value
+            if ($null -ne $candidate) { $word = $candidate; break }
+        }
+    }
+    if ($null -eq $word) { throw ('{0} returned no numeric gmOutput.' -f $MethodName) }
+    return $word
+}
+
+function Invoke-AcerGamingSet {
+    param(
+        [Parameter(Mandatory = $true)][string]$MethodName,
+        [Parameter(Mandatory = $true)][uint64]$Payload
+    )
+    # Returns $true only when the provider answered with status byte 0.
+    # Throws on a missing instance or a provider error so callers fail closed.
+    $instance = Get-AcerGamingInstance
+    if ($null -eq $instance) { throw 'AcerGamingFunction instance not found.' }
+    $result = $instance.$MethodName([uint64]$Payload)
+    if ($null -eq $result) { throw ('{0} returned no result.' -f $MethodName) }
+    $word = $null
+    try { $word = ConvertTo-GamingUInt64 $result.gmOutput } catch { $word = $null }
+    if ($null -eq $word) {
+        foreach ($property in $result.PSObject.Properties) {
+            if ($property.Name -like 'PS*') { continue }
+            $candidate = ConvertTo-GamingUInt64 $property.Value
+            if ($null -ne $candidate) { $word = $candidate; break }
+        }
+    }
+    if ($null -eq $word) { throw ('{0} returned no numeric gmOutput.' -f $MethodName) }
+    $status = [int]($word -band [uint64]0xFF)
+    if ($status -ne 0) {
+        throw ('{0} returned status {1}.' -f $MethodName, $status)
+    }
+    return $true
+}
+
+function Get-GamingPackedValue {
+    param([Parameter(Mandatory = $true)][string]$MethodName,
+          [Parameter(Mandatory = $true)][uint32]$Selector)
+    # Null on any failure (exception, missing word, nonzero status byte):
+    # an unreadable value is unknown, never 0.
+    try {
+        $word = Invoke-AcerGamingGet -MethodName $MethodName -Selector $Selector
+    } catch { return $null }
+    if (([int]($word -band [uint64]0xFF)) -ne 0) { return $null }
+    return [int](($word -shr 8) -band [uint64]0xFFFF)
+}
+
+function ConvertTo-GamingFanMode([int]$Mode) {
+    switch ($Mode) {
+        1 { return 'auto' }
+        2 { return 'turbo' }
+        3 { return 'custom' }
+        default { return $null }
+    }
+}
+
+function Get-GamingState {
+    # Mirrors the snapshot "gaming" object. present=false only when the
+    # AcerGamingFunction instance itself is absent/unreachable; a failed
+    # individual read leaves its own field null and the rest populated.
+    # Never throws: the snapshot path reports it, gaming:status reads it.
+    $state = [ordered]@{
+        present = $false
+        powerMode = $null
+        batteryBoost = $null
+        cpuTempC = $null
+        gpuTempC = $null
+        systemTempC = $null
+        cpuFanRpm = $null
+        gpuFanRpm = $null
+        cpuFanMode = $null
+        gpuFanMode = $null
+        cpuFanPercent = $null
+        gpuFanPercent = $null
+        coolBoost = $null
+        error = $null
+    }
+    try {
+        $instance = Get-AcerGamingInstance
+        if ($null -eq $instance) { return $state }
+        $state.present = $true
+        $state.cpuTempC = Get-GamingPackedValue 'GetGamingSysInfo' 0x0101
+        $state.cpuFanRpm = Get-GamingPackedValue 'GetGamingSysInfo' 0x0201
+        $state.systemTempC = Get-GamingPackedValue 'GetGamingSysInfo' 0x0301
+        $state.gpuFanRpm = Get-GamingPackedValue 'GetGamingSysInfo' 0x0601
+        $state.gpuTempC = Get-GamingPackedValue 'GetGamingSysInfo' 0x0A01
+        $state.cpuFanPercent = Get-GamingPackedValue 'GetGamingFanSpeed' 1
+        $state.gpuFanPercent = Get-GamingPackedValue 'GetGamingFanSpeed' 4
+
+        # BatteryBoost: bit 40 of the raw SysInfo(2) word (NitroSense
+        # CommonFunction.get_wmi_battery_boost_status). Null unless the read
+        # succeeded with status byte 0 -- never a forced false.
+        try {
+            $boostWord = Invoke-AcerGamingGet -MethodName 'GetGamingSysInfo' -Selector 2
+            if (([int]($boostWord -band [uint64]0xFF)) -eq 0) {
+                $state.batteryBoost = ((($boostWord -shr 40) -band [uint64]0xFF) -eq [uint64]1)
+            }
+        } catch { $state.batteryBoost = $null }
+
+        # Fan behavior bitmap 9 (CPU+GPU): CPU mode bits 8-9, GPU bits 14-15.
+        try {
+            $behaviorWord = Invoke-AcerGamingGet -MethodName 'GetGamingFanBehavior' -Selector 9
+            if (([int]($behaviorWord -band [uint64]0xFF)) -eq 0) {
+                $state.cpuFanMode = ConvertTo-GamingFanMode ([int](($behaviorWord -shr 8) -band [uint64]0x3))
+                $state.gpuFanMode = ConvertTo-GamingFanMode ([int](($behaviorWord -shr 14) -band [uint64]0x3))
+            }
+        } catch {
+            $state.cpuFanMode = $null
+            $state.gpuFanMode = $null
+        }
+
+        # Operation mode byte: only 0/1/4 decode for this model.
+        $modeByte = Get-GamingPackedValue 'GetGamingMiscSetting' 0x0B
+        if ($null -ne $modeByte) {
+            switch ($modeByte) {
+                0 { $state.powerMode = 'quiet' }
+                1 { $state.powerMode = 'default' }
+                4 { $state.powerMode = 'extreme' }
+                default { $state.powerMode = $null }
+            }
+        }
+
+        # CoolBoost candidate 0x207: only a clean 0/1 byte decodes (the probe
+        # read 0xFF there, which must stay unknown). Read-only in this lane.
+        $coolByte = Get-GamingPackedValue 'GetGamingMiscSetting' 0x0207
+        if ($null -ne $coolByte) {
+            if ($coolByte -eq 0) { $state.coolBoost = $false }
+            elseif ($coolByte -eq 1) { $state.coolBoost = $true }
+            else { $state.coolBoost = $null }
+        }
+    } catch {
+        $state.error = $_.Exception.Message
+    }
+    return $state
+}
+
+function Get-GamingSnapshotObject {
+    # Snapshot gaming reads hold the firmware lock like every other gaming
+    # operation. A lock failure (timeout) degrades to present=$false with the
+    # error set instead of throwing out of Get-SnapshotJson.
+    try {
+        return Invoke-FirmwareLocked { Get-GamingState }
+    } catch {
+        return [ordered]@{
+            present = $false
+            powerMode = $null
+            batteryBoost = $null
+            cpuTempC = $null
+            gpuTempC = $null
+            systemTempC = $null
+            cpuFanRpm = $null
+            gpuFanRpm = $null
+            cpuFanMode = $null
+            gpuFanMode = $null
+            cpuFanPercent = $null
+            gpuFanPercent = $null
+            coolBoost = $null
+            error = $_.Exception.Message
+        }
+    }
+}
+
+function Test-GamingPowerGuard {
+    # NitroSense refuses mode/fan changes unless AC is connected and the
+    # battery is at 40% or more. Guard here, before any gaming write.
+    # Returns $null when the write may proceed, or the refusal message.
+    # An unreadable percent does not refuse on its own (only a readable
+    # percent below 40 does); an unreadable powerOnline always refuses,
+    # because "unknown" must never read as "on AC".
+    $telemetry = Get-BatteryTelemetry
+    if ($telemetry.powerOnline -ne $true) {
+        return 'REFUSED: gaming changes need AC power connected (the charger appears unplugged or its state is unknown). Plug in the charger and retry.'
+    }
+    if ($null -ne $telemetry.percent -and $telemetry.percent -lt 40) {
+        return ('REFUSED: gaming changes need the battery at 40% or more (currently {0}%). Charge the battery and retry.' -f $telemetry.percent)
+    }
+    return $null
+}
+
+function Get-GamingOperationMode {
+    # Verified operation mode string ('quiet'|'default'|'extreme') or $null
+    # when the read failed or the byte is outside the exposed enum.
+    $modeByte = Get-GamingPackedValue 'GetGamingMiscSetting' 0x0B
+    if ($null -eq $modeByte) { return $null }
+    switch ($modeByte) {
+        0 { return 'quiet' }
+        1 { return 'default' }
+        4 { return 'extreme' }
+        default { return $null }
+    }
+}
+
+function Get-GamingFanModes {
+    # @{ cpu = ...; gpu = ... } decoded from the behavior bitmap word, or
+    # $null when the read failed / the status byte is nonzero. Each side is
+    # $null when its 2-bit mode is outside 1..3.
+    try {
+        $word = Invoke-AcerGamingGet -MethodName 'GetGamingFanBehavior' -Selector 9
+    } catch { return $null }
+    if (([int]($word -band [uint64]0xFF)) -ne 0) { return $null }
+    return @{
+        cpu = ConvertTo-GamingFanMode ([int](($word -shr 8) -band [uint64]0x3))
+        gpu = ConvertTo-GamingFanMode ([int](($word -shr 14) -band [uint64]0x3))
+    }
+}
+
+function Invoke-GamingCommand([string]$cmd) {
+    # gaming:* never touches BatteryControl, so this dispatches before the
+    # BatteryControl lookup (with gpu:*). Every write is followed by a
+    # read-back verification under the firmware lock; a mismatch is exit 1
+    # with the actual firmware state in the message, never a claimed success.
+    $isWrite = ($cmd -like 'gaming:mode:*' -or $cmd -like 'gaming:fan:*')
+
+    if ($cmd -eq 'gaming:status') {
+        $state = $null
+        try { $state = Invoke-FirmwareLocked { Get-GamingState } }
+        catch { $state = $null }
+        if ($null -eq $state) {
+            $failure = 'could not read gaming state (firmware lock unavailable).'
+            if ($directMode) { Direct-Exit 1 ('ERROR: ' + $failure) }
+            Say ('ERROR: ' + $failure); Emit $nonce 1
+        }
+        if (-not $state.present) {
+            $missing = 'AcerGamingFunction instance not found; this firmware exposes no gaming interface.'
+            if ($directMode) { Direct-Exit 2 $missing }
+            Say ('ERROR: ' + $missing); Emit $nonce 2
+        }
+        $line = ('Gaming: powerMode={0}, batteryBoost={1}, cpuTempC={2}, gpuTempC={3}, ' +
+            'systemTempC={4}, cpuFanRpm={5}, gpuFanRpm={6}, cpuFanMode={7}, gpuFanMode={8}, ' +
+            'cpuFanPercent={9}, gpuFanPercent={10}, coolBoost={11}.') -f `
+            $state.powerMode, $state.batteryBoost, $state.cpuTempC, $state.gpuTempC,
+            $state.systemTempC, $state.cpuFanRpm, $state.gpuFanRpm, $state.cpuFanMode,
+            $state.gpuFanMode, $state.cpuFanPercent, $state.gpuFanPercent, $state.coolBoost
+        if ($directMode) { Direct-Exit 0 $line }
+        Say $line
+        Emit $nonce 0
+    }
+
+    if ($isWrite) {
+        # Present check first: an absent interface is exit 2, not a guard
+        # refusal or a write failure.
+        if ($null -eq (Get-AcerGamingInstance)) {
+            $missing = 'AcerGamingFunction instance not found; this firmware exposes no gaming interface.'
+            if ($directMode) { Direct-Exit 2 $missing }
+            Say ('ERROR: ' + $missing); Emit $nonce 2
+        }
+        $refusal = Test-GamingPowerGuard
+        if ($null -ne $refusal) {
+            if ($directMode) { Direct-Exit 5 $refusal }
+            Say $refusal
+            Emit $nonce 5
+        }
+    }
+
+    if ($cmd -like 'gaming:mode:*') {
+        $modeName = $cmd.Substring('gaming:mode:'.Length)
+        $modeByte = $null
+        switch ($modeName) {
+            'quiet' { $modeByte = 0 }
+            'default' { $modeByte = 1 }
+            'extreme' { $modeByte = 4 }
+            default { $modeByte = $null }
+        }
+        if ($null -eq $modeByte) {
+            $bad = "unknown gaming mode: $cmd (expected quiet, default or extreme)."
+            if ($directMode) { Direct-Exit 4 $bad }
+            Say ('ERROR: ' + $bad); Emit $nonce 4
+        }
+        try {
+            Invoke-FirmwareLocked {
+                $payload = ([uint64]$modeByte -shl 8) -bor [uint64]0x0B
+                $null = Invoke-AcerGamingSet -MethodName 'SetGamingMiscSetting' -Payload $payload
+                Start-Sleep -Milliseconds 700
+                $actual = Get-GamingOperationMode
+                if ($actual -ne $modeName) {
+                    $seen = if ($null -eq $actual) { 'unknown' } else { $actual }
+                    throw ('operation mode write to {0} did not verify on read-back (now: {1}); the firmware rejected or ignored the change' -f $modeName, $seen)
+                }
+                $done = ('Gaming operation mode set and verified: {0}.' -f $modeName)
+                if ($directMode) { Direct-Exit 0 $done }
+                Say $done
+                Emit $nonce 0
+            }
+        } catch {
+            if ($directMode) { Direct-Exit 1 ('ERROR: ' + $_.Exception.Message) }
+            Say ('ERROR: ' + $_.Exception.Message); Emit $nonce 1
+        }
+    }
+
+    if ($cmd -eq 'gaming:fan:auto' -or $cmd -eq 'gaming:fan:max') {
+        $targetMode = 1
+        $targetWord = 'auto'
+        if ($cmd -eq 'gaming:fan:max') { $targetMode = 2; $targetWord = 'turbo' }
+        try {
+            Invoke-FirmwareLocked {
+                $payload = ([uint64]9) -bor ([uint64]$targetMode -shl 16) -bor ([uint64]$targetMode -shl 22)
+                $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanBehavior' -Payload $payload
+                Start-Sleep -Milliseconds 700
+                $actual = Get-GamingFanModes
+                if ($null -eq $actual -or $actual.cpu -ne $targetWord -or $actual.gpu -ne $targetWord) {
+                    $seen = 'unknown'
+                    if ($null -ne $actual) { $seen = ('cpu={0}, gpu={1}' -f $actual.cpu, $actual.gpu) }
+                    throw ('fan behavior write to {0} did not verify on read-back (now: {1})' -f $targetWord, $seen)
+                }
+                $done = ('Gaming fans set to {0} for both fans and verified.' -f $(if ($targetWord -eq 'turbo') { 'turbo (max)' } else { $targetWord }))
+                if ($directMode) { Direct-Exit 0 $done }
+                Say $done
+                Emit $nonce 0
+            }
+        } catch {
+            if ($directMode) { Direct-Exit 1 ('ERROR: ' + $_.Exception.Message) }
+            Say ('ERROR: ' + $_.Exception.Message); Emit $nonce 1
+        }
+    }
+
+    if ($cmd -like 'gaming:fan:custom:*') {
+        $customMatch = [regex]::Match($cmd, '^gaming:fan:custom:(\d+):(\d+)$')
+        if (-not $customMatch.Success) {
+            $bad = "bad gaming fan command: $cmd (expected gaming:fan:custom:<cpuPercent>:<gpuPercent>)."
+            if ($directMode) { Direct-Exit 4 $bad }
+            Say ('ERROR: ' + $bad); Emit $nonce 4
+        }
+        $cpuPercent = $null
+        $gpuPercent = $null
+        try {
+            $cpuPercent = [int]$customMatch.Groups[1].Value
+            $gpuPercent = [int]$customMatch.Groups[2].Value
+        } catch { $cpuPercent = $null; $gpuPercent = $null }
+        if ($null -eq $cpuPercent -or $null -eq $gpuPercent -or
+            $cpuPercent -lt 20 -or $cpuPercent -gt 100 -or $gpuPercent -lt 20 -or $gpuPercent -gt 100) {
+            $bad = ('fan percent out of range (20..100): cpu={0}, gpu={1}.' -f $customMatch.Groups[1].Value, $customMatch.Groups[2].Value)
+            if ($directMode) { Direct-Exit 4 $bad }
+            Say ('ERROR: ' + $bad); Emit $nonce 4
+        }
+        try {
+            Invoke-FirmwareLocked {
+                # Behavior first (custom for both fans), then the two speeds,
+                # then one combined read-back. On any failure the firmware is
+                # left exactly as it stands and the error reports what was
+                # verified: no silent rollback is attempted, except in the
+                # success message's note when behavior alone was applied.
+                $behaviorPayload = ([uint64]9) -bor ([uint64]3 -shl 16) -bor ([uint64]3 -shl 22)
+                $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanBehavior' -Payload $behaviorPayload
+                try {
+                    $cpuPayload = ([uint64]$cpuPercent -shl 8) -bor [uint64]1
+                    $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanSpeed' -Payload $cpuPayload
+                    $gpuPayload = ([uint64]$gpuPercent -shl 8) -bor [uint64]4
+                    $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanSpeed' -Payload $gpuPayload
+                } catch {
+                    throw ('custom fan speeds were only partially applied ({0}); fan behavior is now custom, speeds are unverified. No rollback was attempted.' -f $_.Exception.Message)
+                }
+                Start-Sleep -Milliseconds 700
+                $actualModes = Get-GamingFanModes
+                $actualCpu = Get-GamingPackedValue 'GetGamingFanSpeed' 1
+                $actualGpu = Get-GamingPackedValue 'GetGamingFanSpeed' 4
+                $problems = @()
+                if ($null -eq $actualModes -or $actualModes.cpu -ne 'custom' -or $actualModes.gpu -ne 'custom') {
+                    $problems += 'fan behavior is not custom/custom on read-back'
+                }
+                if ($actualCpu -ne $cpuPercent) { $problems += ('cpu fan percent reads back {0}, wanted {1}' -f $actualCpu, $cpuPercent) }
+                if ($actualGpu -ne $gpuPercent) { $problems += ('gpu fan percent reads back {0}, wanted {1}' -f $actualGpu, $gpuPercent) }
+                if ($problems.Count -gt 0) {
+                    throw ('custom fan write did not verify ({0}); the firmware was left as-is, no rollback was attempted.' -f ($problems -join '; '))
+                }
+                $done = ('Gaming fans custom set and verified: cpu {0}%, gpu {1}%.' -f $cpuPercent, $gpuPercent)
+                if ($directMode) { Direct-Exit 0 $done }
+                Say $done
+                Emit $nonce 0
+            }
+        } catch {
+            if ($directMode) { Direct-Exit 1 ('ERROR: ' + $_.Exception.Message) }
+            Say ('ERROR: ' + $_.Exception.Message); Emit $nonce 1
+        }
+    }
+
+    # Unreachable with the current whitelist. Terminate rather than fall
+    # through to the charge-limit write below.
+    if ($directMode) { Direct-Exit 4 "unknown gaming command: $cmd" }
+    Say "ERROR: unknown gaming command: $cmd"; Emit $nonce 4
 }
 
 function Invoke-GpuCommand([string]$cmd) {
@@ -583,13 +1074,14 @@ function Get-SnapshotJson([Nullable[bool]]$supported) {
 
     $battery = Get-BatteryTelemetry
     $snapshot = [ordered]@{
-        schema = 4
+        schema = 5
         limitOn = $limitOn
         desired = $desiredValue
         supported = $supportedValue
         calibration = $calibration
         battery = $battery
         gpu = (Get-GpuSnapshotObject)
+        gaming = (Get-GamingSnapshotObject)
         restoreLog = $restoreEntries
         installedAt = $installedAt
     }
@@ -1149,9 +1641,12 @@ if ($directMode) {
     if ($nonce -notmatch '^[0-9A-Za-z]{4,64}$' -or
         ($command -notmatch '^task:(enable|disable):[A-Za-z0-9_-]+$' -and
          $command -notmatch '^service:(auto|manual):[A-Za-z0-9_-]+$' -and
+         $command -notmatch '^gaming:fan:custom:\d+:\d+$' -and
          @('status', 'on', 'off', 'toggle', 'snapshot',
            'calibration:on', 'calibration:off', 'calibration:status',
-           'gpu:status', 'gpu:on', 'gpu:off') -notcontains $command)) {
+           'gpu:status', 'gpu:on', 'gpu:off',
+           'gaming:status', 'gaming:mode:quiet', 'gaming:mode:default',
+           'gaming:mode:extreme', 'gaming:fan:auto', 'gaming:fan:max') -notcontains $command)) {
         Say 'ERROR: malformed request.'
         Emit $nonce 4
     }
@@ -1187,12 +1682,12 @@ if ($command -like 'task:*' -or $command -like 'service:*') {
 }
 
 # ---------------- WMI --------------------------------------------------------
-# GPU commands never touch BatteryControl: they must work even when the Acer
-# provider is absent or stuck.
+# GPU and gaming commands never touch BatteryControl: they must work even when
+# the Acer provider is absent or stuck.
 $bc = $null
 $attempts = 1
 if ($directMode -and $command -eq 'restore') { $attempts = 10 }
-if ($command -notlike 'gpu:*') {
+if ($command -notlike 'gpu:*' -and $command -notlike 'gaming:*') {
     for ($attempt = 1; $attempt -le $attempts -and $null -eq $bc; $attempt++) {
         try { $bc = Get-WmiObject -Namespace root\wmi -Class BatteryControl -ErrorAction Stop } catch { $bc = $null }
         if ($null -eq $bc -and $attempt -lt $attempts) { Start-Sleep -Seconds 3 }
@@ -1272,6 +1767,13 @@ if ($directMode -and $command -eq 'restore') {
 # the charge limit. Invoke-GpuCommand always terminates via Emit/Direct-Exit.
 if ($command -like 'gpu:*') {
     Invoke-GpuCommand $command
+}
+
+# Gaming dispatch. Must sit before Read-Limit below for the same reason as the
+# GPU dispatch: $bc is $null on this path. Invoke-GamingCommand always
+# terminates via Emit/Direct-Exit.
+if ($command -like 'gaming:*') {
+    Invoke-GamingCommand $command
 }
 
 # ---------------- calibration -------------------------------------------------

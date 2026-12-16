@@ -60,6 +60,13 @@ public sealed partial class HealthPage : Page
         ValueFade.SetText(RateValue, ViewModel.RateText);
         ValueFade.SetText(RemainingValue, ViewModel.RemainingCapacityText);
         ValueFade.SetText(EstimatedValue, ViewModel.EstimatedTimeText);
+        if (ViewModel.GamingPresent)
+        {
+            ValueFade.SetText(CpuTempValue, ViewModel.CpuTempText);
+            ValueFade.SetText(GpuTempValue, ViewModel.GpuTempText);
+            ValueFade.SetText(CpuFanValue, ViewModel.CpuFanRpmText);
+            ValueFade.SetText(GpuFanValue, ViewModel.GpuFanRpmText);
+        }
 
         UpdateCalibrationCard();
     }

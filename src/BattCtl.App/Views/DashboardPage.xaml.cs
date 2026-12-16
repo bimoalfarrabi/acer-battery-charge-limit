@@ -79,6 +79,14 @@ public sealed partial class DashboardPage : Page
         ValueFade.SetText(CyclesValue, ViewModel.CycleCountText);
         ValueFade.SetText(VoltageValue, ViewModel.VoltageText);
         SyncCalibrationNotice();
+        SyncPerformanceSummary();
+    }
+
+    // Power mode + fan mode only, matching the brief's "one small card" scope
+    // for Dashboard; the detail lives on the Performance page itself.
+    private void SyncPerformanceSummary()
+    {
+        PerformanceSummary.Text = $"{ViewModel.PowerModeText} mode \u00B7 {ViewModel.FanModeText} fan";
     }
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -234,6 +242,11 @@ public sealed partial class DashboardPage : Page
     private void ViewCalibration_Click(object sender, RoutedEventArgs e)
     {
         App.MainWindow?.NavigateTo(typeof(BattCtl.App.Views.HealthPage));
+    }
+
+    private void OpenPerformance_Click(object sender, RoutedEventArgs e)
+    {
+        App.MainWindow?.NavigateTo(typeof(BattCtl.App.Views.PerformancePage));
     }
 
     private void CheckAgain_Click(object sender, RoutedEventArgs e)

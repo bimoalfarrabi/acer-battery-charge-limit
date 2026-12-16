@@ -75,6 +75,26 @@
                             <TextBlock Text="Estimated time" Style="{StaticResource DetailLabelStyle}" />
                             <TextBlock x:Name="EstimatedValue" Style="{StaticResource DetailValueStyle}" />
                         </Grid>
+                        <Grid x:Name="CpuTempRow"
+                              Visibility="{x:Bind ViewModel.GamingPresent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <TextBlock Text="CPU temperature" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="CpuTempValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid x:Name="GpuTempRow"
+                              Visibility="{x:Bind ViewModel.GamingPresent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <TextBlock Text="GPU temperature" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="GpuTempValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid x:Name="CpuFanRow"
+                              Visibility="{x:Bind ViewModel.GamingPresent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <TextBlock Text="CPU fan" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="CpuFanValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid x:Name="GpuFanRow"
+                              Visibility="{x:Bind ViewModel.GamingPresent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <TextBlock Text="GPU fan" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="GpuFanValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
                     </StackPanel>
                 </Border>
             </StackPanel>
