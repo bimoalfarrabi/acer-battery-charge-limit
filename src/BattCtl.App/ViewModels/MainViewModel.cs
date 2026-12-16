@@ -37,18 +37,44 @@ public sealed class MainViewModel : ObservableObject
     private string? _reapplyMessage;
     private bool _reapplySucceeded;
 
-    // Gaming (NitroSense bridge) card state. Mirrors the GPU pending/message
-    // pattern: an optimistic display value while a request is in flight, a
-    // non-blocking message once it settles.
-    private string? _pendingPowerMode;
-    private string? _pendingFanMode;
-    private bool _gamingPowerModePending;
-    private bool _gamingFanModePending;
-    private bool _gamingCustomFanPending;
+    // Gaming (NitroSense bridge) card state, per power context: the AC
+    // (charger) and DC (battery) groups each carry their own saved
+    // preference (desiredAcMode/desiredDcMode and the fan equivalents on
+    // the snapshot), their own optimistic display value while a request is
+    // in flight, and their own pending flags, so picking a mode in one
+    // group never moves the other group's radios. Selecting a mode in the
+    // inactive group only saves that preference; selecting in the active
+    // group applies it now. Mirrors the GPU pending/message pattern.
+    private string? _pendingAcPowerMode;
+    private string? _pendingDcPowerMode;
+    private string? _pendingAcFanMode;
+    private string? _pendingDcFanMode;
+    private bool _gamingAcPowerModePending;
+    private bool _gamingDcPowerModePending;
+    private bool _gamingAcFanModePending;
+    private bool _gamingDcFanModePending;
+    private bool _gamingAcCustomFanPending;
+    private bool _gamingDcCustomFanPending;
     private string? _gamingMessage;
     private bool _gamingMessageIsError;
-    private int _cpuFanPercentInput = 50;
-    private int _gpuFanPercentInput = 50;
+    // Local "Custom" selections (unlock the sliders before any command is
+    // sent), one per context; see the fan request methods below.
+    private string? _acFanModeOverride;
+    private string? _dcFanModeOverride;
+    // Custom slider positions, one pair per context. Seeded from the
+    // confirmed firmware percents until the user drags them (see
+    // ApplySnapshot), then owned by each slider until Apply.
+    private int _acCpuFanPercentInput = 50;
+    private int _acGpuFanPercentInput = 50;
+    private int _dcCpuFanPercentInput = 50;
+    private int _dcGpuFanPercentInput = 50;
+    // A slider the user has dragged since the last seed: polls skip it so a
+    // background refresh cannot pull the thumb back mid-drag. Seeding clears
+    // the flag; the slider property setters set it (see below).
+    private bool _acCpuSliderDirty;
+    private bool _acGpuSliderDirty;
+    private bool _dcCpuSliderDirty;
+    private bool _dcGpuSliderDirty;
 
     // Calibration card state. _calibrationPending covers both directions of a
     // round trip; _calibrationStopInFlight guards Stop's reentry separately,
@@ -622,11 +648,13 @@ public sealed class MainViewModel : ObservableObject
 
     // ---- Gaming (NitroSense bridge) ---------------------------------------
     //
-    // The firmware interface exposes one power mode and one fan policy shared
-    // by both the CPU and GPU fan (the UI it replaces has a single control for
-    // both), plus read-only temperature/RPM telemetry and two read-only
-    // switches (battery boost, CoolBoost). Optimistic display + pending flag,
-    // same shape as the charge limit and GPU cards above.
+    // Power mode and fan mode are saved separately for the charger (AC) and
+    // for battery operation (DC). The snapshot's desiredAcMode/desiredDcMode
+    // and desiredAcFan/desiredDcFan carry those saved preferences; the
+    // firmware-reported powerMode/cpuFanMode/gpuFanMode/percents say what is
+    // actually running right now and are shown separately in Monitoring.
+    // Optimistic display + pending flag, same shape as the charge limit and
+    // GPU cards above, but per context.
 
     public bool GamingPresent => _snapshot?.Gaming?.Present == true;
 
@@ -635,29 +663,48 @@ public sealed class MainViewModel : ObservableObject
     public string GamingErrorText => _snapshot?.Gaming?.Error ?? string.Empty;
 
     // Whether any gaming control may be interacted with: present and no
-    // reported firmware error. Per-group enabled properties below layer the
-    // pending/selection checks on top of this.
+    // reported firmware error. Both context groups stay enabled while the
+    // other context is active (picking there saves a preference), so the
+    // guards below only layer the per-group pending checks on top of this.
     private bool GamingControlsEnabled => GamingPresent && !GamingHasError;
 
-    public bool IsPowerModePending => _gamingPowerModePending;
+    // The machine's current power context, from the worker. Null when the
+    // worker did not report one: no group is marked active then.
+    public string? PowerContext => _snapshot?.Gaming?.PowerContext;
 
-    public bool IsFanModePending => _gamingFanModePending;
+    public bool IsAcContext => PowerContext == "ac";
 
-    public bool IsCustomFanPending => _gamingCustomFanPending;
+    public bool IsDcContext => PowerContext == "dc";
 
-    // The user's optimistic choice while pending, otherwise the confirmed mode.
-    public string? PowerModeDisplayValue => _pendingPowerMode ?? _snapshot?.Gaming?.PowerMode;
+    public string PowerContextText => PowerContext switch
+    {
+        "ac" => "On charger now",
+        "dc" => "On battery now",
+        _ => UnknownValue
+    };
 
-    // Local "Custom" selection (unlocks the sliders before any command is
-    // sent) wins over a pending Auto/Max request, which wins over the
-    // confirmed firmware state.
-    public string? FanModeDisplayValue => _fanModeOverride ?? _pendingFanMode ?? MergedFanMode;
+    public bool IsAcPowerModePending => _gamingAcPowerModePending;
+
+    public bool IsDcPowerModePending => _gamingDcPowerModePending;
+
+    public bool IsAcFanModePending => _gamingAcFanModePending;
+
+    public bool IsDcFanModePending => _gamingDcFanModePending;
+
+    public bool IsAcCustomFanPending => _gamingAcCustomFanPending;
+
+    public bool IsDcCustomFanPending => _gamingDcCustomFanPending;
+
+    // Firmware state right now (not a preference): what the worker reports
+    // as running. Shown in Monitoring and on the Dashboard card.
+    public string? CurrentPowerMode => _snapshot?.Gaming?.PowerMode;
 
     // The worker reports one fan mode per channel (cpuFanMode, gpuFanMode);
-    // the UI shows one combined mode. Every write here sets both at once, so
-    // they should always agree. If they disagree (set from elsewhere, such as
-    // the CLI), the UI shows unknown rather than picking a side.
-    private string? MergedFanMode
+    // the UI shows one combined current mode. Every write here sets both at
+    // once, so they should always agree. If they disagree (set from
+    // elsewhere, such as the CLI), the UI shows unknown rather than
+    // picking a side.
+    public string? CurrentFanMode
     {
         get
         {
@@ -671,49 +718,127 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    public bool PowerModeControlsEnabled => GamingControlsEnabled && !IsPowerModePending;
+    public string PowerModeText => FormatPowerMode(CurrentPowerMode);
 
-    public bool FanModeControlsEnabled => GamingControlsEnabled && !IsFanModePending;
+    public string FanModeText => FormatFanMode(CurrentFanMode);
 
-    public bool CustomFanControlsEnabled =>
-        FanModeControlsEnabled && FanModeDisplayValue == "custom" && !IsCustomFanPending;
-
-    public bool IsPowerModeQuiet => PowerModeDisplayValue == "quiet";
-    public bool IsPowerModeDefault => PowerModeDisplayValue == "default";
-    public bool IsPowerModeExtreme => PowerModeDisplayValue == "extreme";
-    public bool IsFanModeAuto => FanModeDisplayValue == "auto";
-    public bool IsFanModeMax => FanModeDisplayValue == "max";
-    public bool IsFanModeCustom => FanModeDisplayValue == "custom";
-
-    public string PowerModeText => PowerModeDisplayValue switch
+    public string PerformanceSummaryText
     {
-        "quiet" => "Quiet",
-        "default" => "Default",
-        "extreme" => "Extreme",
-        _ => UnknownValue
-    };
-
-    public string FanModeText => FanModeDisplayValue switch
-    {
-        "auto" => "Auto",
-        "max" => "Max",
-        "custom" => "Custom",
-        _ => UnknownValue
-    };
-
-    // The slider inputs track the confirmed percent until the user drags
-    // them; the page's code-behind owns the live drag value and calls
-    // RequestCustomFanAsync with the final numbers on Apply.
-    public int CpuFanPercentInput
-    {
-        get => _cpuFanPercentInput;
-        set => SetProperty(ref _cpuFanPercentInput, Math.Clamp(value, 20, 100));
+        get
+        {
+            var mode = FormatPowerMode(CurrentPowerMode);
+            return PowerContext switch
+            {
+                "ac" => $"{mode} \u00B7 On charger now",
+                "dc" => $"{mode} \u00B7 On battery now",
+                _ => $"{mode} mode \u00B7 {FormatFanMode(CurrentFanMode)} fan"
+            };
+        }
     }
 
-    public int GpuFanPercentInput
+    // Per-context display values: the user's optimistic choice while a
+    // request is in flight, otherwise that context's saved preference. A
+    // null preference means "not set": no radio is checked. The firmware
+    // state above is never used to fill these in.
+    public string? AcPowerModeDisplayValue => _pendingAcPowerMode ?? _snapshot?.Gaming?.DesiredAcMode;
+
+    public string? DcPowerModeDisplayValue => _pendingDcPowerMode ?? _snapshot?.Gaming?.DesiredDcMode;
+
+    // Local "Custom" selection (unlocks the sliders before any command is
+    // sent) wins over a pending Auto/Max request, which wins over that
+    // context's saved fan preference.
+    public string? AcFanModeDisplayValue => _acFanModeOverride ?? _pendingAcFanMode ?? _snapshot?.Gaming?.DesiredAcFan;
+
+    public string? DcFanModeDisplayValue => _dcFanModeOverride ?? _pendingDcFanMode ?? _snapshot?.Gaming?.DesiredDcFan;
+
+    public bool AcPowerModeControlsEnabled => GamingControlsEnabled && !IsAcPowerModePending;
+
+    public bool DcPowerModeControlsEnabled => GamingControlsEnabled && !IsDcPowerModePending;
+
+    public bool AcFanModeControlsEnabled => GamingControlsEnabled && !IsAcFanModePending;
+
+    public bool DcFanModeControlsEnabled => GamingControlsEnabled && !IsDcFanModePending;
+
+    public bool AcCustomFanControlsEnabled =>
+        AcFanModeControlsEnabled && AcFanModeDisplayValue == "custom" && !IsAcCustomFanPending;
+
+    public bool DcCustomFanControlsEnabled =>
+        DcFanModeControlsEnabled && DcFanModeDisplayValue == "custom" && !IsDcCustomFanPending;
+
+    // Shown under each group's heading. A set preference names the mode; an
+    // unset one says so plainly instead of implying a selection.
+    public string AcPowerModeSavedText => FormatSavedPowerMode(_snapshot?.Gaming?.DesiredAcMode);
+
+    public string DcPowerModeSavedText => FormatSavedPowerMode(_snapshot?.Gaming?.DesiredDcMode);
+
+    public string AcFanModeSavedText => FormatSavedFanMode(_snapshot?.Gaming?.DesiredAcFan, _snapshot?.Gaming?.DesiredAcFanCpu, _snapshot?.Gaming?.DesiredAcFanGpu);
+
+    public string DcFanModeSavedText => FormatSavedFanMode(_snapshot?.Gaming?.DesiredDcFan, _snapshot?.Gaming?.DesiredDcFanCpu, _snapshot?.Gaming?.DesiredDcFanGpu);
+
+    public bool IsAcPowerModeQuiet => AcPowerModeDisplayValue == "quiet";
+    public bool IsAcPowerModeDefault => AcPowerModeDisplayValue == "default";
+    public bool IsAcPowerModeExtreme => AcPowerModeDisplayValue == "extreme";
+    public bool IsDcPowerModeQuiet => DcPowerModeDisplayValue == "quiet";
+    public bool IsDcPowerModeDefault => DcPowerModeDisplayValue == "default";
+    public bool IsDcPowerModeExtreme => DcPowerModeDisplayValue == "extreme";
+    public bool IsAcFanModeAuto => AcFanModeDisplayValue == "auto";
+    public bool IsAcFanModeMax => AcFanModeDisplayValue == "max";
+    public bool IsAcFanModeCustom => AcFanModeDisplayValue == "custom";
+    public bool IsDcFanModeAuto => DcFanModeDisplayValue == "auto";
+    public bool IsDcFanModeMax => DcFanModeDisplayValue == "max";
+    public bool IsDcFanModeCustom => DcFanModeDisplayValue == "custom";
+
+    // Custom slider positions, one pair per context. Seeded from the
+    // confirmed state by SeedCustomFanSlidersFrom until the user drags a
+    // slider; from then on that slider keeps the user's value across polls
+    // until Apply confirms it (the confirmed snapshot reseeds it). A value
+    // only reaches the worker on Apply.
+    public int AcCpuFanPercentInput
     {
-        get => _gpuFanPercentInput;
-        set => SetProperty(ref _gpuFanPercentInput, Math.Clamp(value, 20, 100));
+        get => _acCpuFanPercentInput;
+        set
+        {
+            if (SetProperty(ref _acCpuFanPercentInput, Math.Clamp(value, 20, 100)))
+            {
+                _acCpuSliderDirty = true;
+            }
+        }
+    }
+
+    public int AcGpuFanPercentInput
+    {
+        get => _acGpuFanPercentInput;
+        set
+        {
+            if (SetProperty(ref _acGpuFanPercentInput, Math.Clamp(value, 20, 100)))
+            {
+                _acGpuSliderDirty = true;
+            }
+        }
+    }
+
+    public int DcCpuFanPercentInput
+    {
+        get => _dcCpuFanPercentInput;
+        set
+        {
+            if (SetProperty(ref _dcCpuFanPercentInput, Math.Clamp(value, 20, 100)))
+            {
+                _dcCpuSliderDirty = true;
+            }
+        }
+    }
+
+    public int DcGpuFanPercentInput
+    {
+        get => _dcGpuFanPercentInput;
+        set
+        {
+            if (SetProperty(ref _dcGpuFanPercentInput, Math.Clamp(value, 20, 100)))
+            {
+                _dcGpuSliderDirty = true;
+            }
+        }
     }
 
     public string CpuTempText => _snapshot?.Gaming?.CpuTempC is int c ? $"{c}\u00B0C" : UnknownValue;
@@ -761,32 +886,57 @@ public sealed class MainViewModel : ObservableObject
     public void DismissGamingMessage() => GamingMessage = null;
 
     // A guard refusal is the safety design working, not a failure, so it is a
-    // warning carrying the worker's own words (same contract as the GPU card).
-    public async Task RequestPowerModeAsync(string mode)
+    // warning carrying the worker's own words (same contract as the GPU
+    // card). Both request methods write the explicit-context command: the
+    // active group's choice applies now, the inactive group's choice is
+    // saved as that context's preference only, and the message says which.
+    public async Task RequestPowerModeAsync(string context, string mode)
     {
+        if (context is not ("ac" or "dc"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(context), context, "Context must be ac or dc.");
+        }
+
         if (mode is not ("quiet" or "default" or "extreme"))
         {
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Mode must be quiet, default, or extreme.");
         }
 
-        if (_gamingPowerModePending || mode == _snapshot?.Gaming?.PowerMode)
+        var isActive = context == PowerContext;
+        if (context == "ac")
         {
-            return;
+            if (_gamingAcPowerModePending || mode == AcPowerModeDisplayValue)
+            {
+                return;
+            }
+
+            _pendingAcPowerMode = mode;
+            _gamingAcPowerModePending = true;
+        }
+        else
+        {
+            if (_gamingDcPowerModePending || mode == DcPowerModeDisplayValue)
+            {
+                return;
+            }
+
+            _pendingDcPowerMode = mode;
+            _gamingDcPowerModePending = true;
         }
 
-        _pendingPowerMode = mode;
-        _gamingPowerModePending = true;
         GamingMessage = null;
         RaiseAllPropertiesChanged();
 
         try
         {
-            await _client.SendCommandAsync($"gaming:mode:{mode}", _shutdownTokenSource.Token);
+            await _client.SendCommandAsync($"gaming:mode:{context}:{mode}", _shutdownTokenSource.Token);
             var snapshot = await _client.GetSnapshotAsync(_shutdownTokenSource.Token);
             ApplySnapshot(snapshot, persist: true);
 
             GamingMessageIsError = false;
-            GamingMessage = snapshot.Gaming?.PowerMode == mode ? null : ConfirmationPendingMessage;
+            GamingMessage = GamingContextSettledMessage(context, mode, isActive,
+                SavedPowerMode(snapshot.Gaming, context) == mode,
+                isActive && snapshot.Gaming?.PowerMode == mode);
         }
         catch (OperationCanceledException)
         {
@@ -803,54 +953,95 @@ public sealed class MainViewModel : ObservableObject
         }
         finally
         {
-            _pendingPowerMode = null;
-            _gamingPowerModePending = false;
+            // Clear only this request's context: the other group stays
+            // clickable (it saves a preference) while this one is pending.
+            if (context == "ac")
+            {
+                _pendingAcPowerMode = null;
+                _gamingAcPowerModePending = false;
+            }
+            else
+            {
+                _pendingDcPowerMode = null;
+                _gamingDcPowerModePending = false;
+            }
+
             RaiseAllPropertiesChanged();
         }
     }
 
-    public async Task RequestFanModeAsync(string mode)
+    public async Task RequestFanModeAsync(string context, string mode)
     {
+        if (context is not ("ac" or "dc"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(context), context, "Context must be ac or dc.");
+        }
+
         if (mode is not ("auto" or "max" or "custom"))
         {
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Mode must be auto, max, or custom.");
         }
 
-        // Custom has no single-command firmware state of its own: selecting it
-        // only unlocks the sliders locally. The actual custom percents go out
+        var isActive = context == PowerContext;
+
+        // Custom has no single-command save of its own here: selecting it
+        // only unlocks that context's sliders locally. The percents go out
         // through RequestCustomFanAsync on Apply, so nothing is sent here.
         if (mode == "custom")
         {
-            if (_fanModeOverride != "custom")
+            if (context == "ac")
             {
-                _fanModeOverride = "custom";
+                if (_acFanModeOverride != "custom")
+                {
+                    _acFanModeOverride = "custom";
+                    RaiseAllPropertiesChanged();
+                }
+            }
+            else if (_dcFanModeOverride != "custom")
+            {
+                _dcFanModeOverride = "custom";
                 RaiseAllPropertiesChanged();
             }
+
             return;
         }
 
-        if (_gamingFanModePending || mode == FanModeDisplayValue)
+        if (context == "ac")
         {
-            return;
+            if (_gamingAcFanModePending || mode == AcFanModeDisplayValue)
+            {
+                return;
+            }
+
+            _acFanModeOverride = null;
+            _pendingAcFanMode = mode;
+            _gamingAcFanModePending = true;
+        }
+        else
+        {
+            if (_gamingDcFanModePending || mode == DcFanModeDisplayValue)
+            {
+                return;
+            }
+
+            _dcFanModeOverride = null;
+            _pendingDcFanMode = mode;
+            _gamingDcFanModePending = true;
         }
 
-        _fanModeOverride = null;
-        _pendingFanMode = mode;
-        _gamingFanModePending = true;
         GamingMessage = null;
         RaiseAllPropertiesChanged();
 
         try
         {
-            await _client.SendCommandAsync(mode == "auto" ? "gaming:fan:auto" : "gaming:fan:max", _shutdownTokenSource.Token);
+            await _client.SendCommandAsync($"gaming:fan:{context}:{mode}", _shutdownTokenSource.Token);
             var snapshot = await _client.GetSnapshotAsync(_shutdownTokenSource.Token);
             ApplySnapshot(snapshot, persist: true);
 
-            var confirmedMode = snapshot.Gaming?.CpuFanMode == snapshot.Gaming?.GpuFanMode
-                ? snapshot.Gaming?.CpuFanMode
-                : null;
             GamingMessageIsError = false;
-            GamingMessage = confirmedMode == mode ? null : ConfirmationPendingMessage;
+            var saved = SavedFanMode(snapshot.Gaming, context) == mode;
+            var confirmed = CurrentFanModeIn(snapshot.Gaming) == mode;
+            GamingMessage = GamingContextSettledMessage(context, mode, isActive, saved, isActive && confirmed);
         }
         catch (OperationCanceledException)
         {
@@ -867,42 +1058,81 @@ public sealed class MainViewModel : ObservableObject
         }
         finally
         {
-            _pendingFanMode = null;
-            _gamingFanModePending = false;
+            if (context == "ac")
+            {
+                _pendingAcFanMode = null;
+                _gamingAcFanModePending = false;
+            }
+            else
+            {
+                _pendingDcFanMode = null;
+                _gamingDcFanModePending = false;
+            }
+
             RaiseAllPropertiesChanged();
         }
     }
 
-    public async Task RequestCustomFanAsync(int cpuPercent, int gpuPercent)
+    public async Task RequestCustomFanAsync(string context, int cpuPercent, int gpuPercent)
     {
+        if (context is not ("ac" or "dc"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(context), context, "Context must be ac or dc.");
+        }
+
+        var isActive = context == PowerContext;
         var cpu = Math.Clamp(cpuPercent, 20, 100);
         var gpu = Math.Clamp(gpuPercent, 20, 100);
 
-        if (_gamingCustomFanPending)
+        if (context == "ac")
         {
-            return;
+            if (_gamingAcCustomFanPending)
+            {
+                return;
+            }
+
+            _gamingAcCustomFanPending = true;
+        }
+        else
+        {
+            if (_gamingDcCustomFanPending)
+            {
+                return;
+            }
+
+            _gamingDcCustomFanPending = true;
         }
 
-        _gamingCustomFanPending = true;
         GamingMessage = null;
         RaiseAllPropertiesChanged();
 
         try
         {
-            await _client.SendCommandAsync($"gaming:fan:custom:{cpu}:{gpu}", _shutdownTokenSource.Token);
+            await _client.SendCommandAsync($"gaming:fan:{context}:custom:{cpu}:{gpu}", _shutdownTokenSource.Token);
             var snapshot = await _client.GetSnapshotAsync(_shutdownTokenSource.Token);
             ApplySnapshot(snapshot, persist: true);
 
-            var confirmed = snapshot.Gaming?.CpuFanPercent == cpu && snapshot.Gaming?.GpuFanPercent == gpu
-                && snapshot.Gaming?.CpuFanMode == "custom" && snapshot.Gaming?.GpuFanMode == "custom";
+            var gaming = snapshot.Gaming;
+            var savedCpu = context == "ac" ? gaming?.DesiredAcFanCpu : gaming?.DesiredDcFanCpu;
+            var savedGpu = context == "ac" ? gaming?.DesiredAcFanGpu : gaming?.DesiredDcFanGpu;
+            var saved = SavedFanMode(gaming, context) == "custom" && savedCpu == cpu && savedGpu == gpu;
+            var confirmed = gaming?.CpuFanPercent == cpu && gaming?.GpuFanPercent == gpu
+                && gaming?.CpuFanMode == "custom" && gaming?.GpuFanMode == "custom";
             GamingMessageIsError = false;
-            GamingMessage = confirmed ? null : ConfirmationPendingMessage;
-            if (confirmed)
+            GamingMessage = GamingContextSettledMessage(context, "custom", isActive, saved, isActive && confirmed);
+            if (saved)
             {
-                // The confirmed snapshot now carries "custom" on its own; the
-                // local override has done its job and would otherwise mask a
-                // later externally-set mode.
-                _fanModeOverride = null;
+                // The confirmed snapshot now carries this context's saved
+                // custom preference on its own; the local override has done
+                // its job and would otherwise mask a later external change.
+                if (context == "ac")
+                {
+                    _acFanModeOverride = null;
+                }
+                else
+                {
+                    _dcFanModeOverride = null;
+                }
             }
         }
         catch (OperationCanceledException)
@@ -920,16 +1150,91 @@ public sealed class MainViewModel : ObservableObject
         }
         finally
         {
-            _gamingCustomFanPending = false;
+            if (context == "ac")
+            {
+                _gamingAcCustomFanPending = false;
+            }
+            else
+            {
+                _gamingDcCustomFanPending = false;
+            }
+
             RaiseAllPropertiesChanged();
         }
     }
 
-    // Local-only override for the fan mode group: lets the user select
-    // "Custom" to unlock the sliders before any command is sent, without
-    // inventing a firmware state. Cleared by picking Auto/Max or by a
-    // confirmed custom apply.
-    private string? _fanModeOverride;
+    // The settled message for a per-context choice. The active group applies
+    // now, so a fully confirmed read-back stays quiet and anything less
+    // reports ConfirmationPendingMessage. The inactive group only saves, so
+    // its message says saved for that context rather than applied now. The
+    // warning severity drops the InfoBar to informational intent without an
+    // error flag; a refused send never reaches here.
+    private static string? GamingContextSettledMessage(
+        string context, string mode, bool isActive, bool saved, bool confirmed)
+    {
+        if (isActive)
+        {
+            return confirmed ? null : ConfirmationPendingMessage;
+        }
+
+        var label = context == "ac" ? "charger" : "battery";
+        var fan = mode is "auto" or "max" or "custom";
+        return saved
+            ? $"Saved for {label}. It applies when this {label} setup is active, so nothing changed right now: {FormatContextMode(mode, fan)}."
+            : ConfirmationPendingMessage;
+    }
+
+    private static string? SavedPowerMode(GamingInfo? gaming, string context) =>
+        context == "ac" ? gaming?.DesiredAcMode : gaming?.DesiredDcMode;
+
+    private static string? SavedFanMode(GamingInfo? gaming, string context) =>
+        context == "ac" ? gaming?.DesiredAcFan : gaming?.DesiredDcFan;
+
+    private static string? CurrentFanModeIn(GamingInfo? gaming)
+    {
+        if (gaming is null)
+        {
+            return null;
+        }
+
+        return gaming.CpuFanMode == gaming.GpuFanMode ? gaming.CpuFanMode : null;
+    }
+
+    private static string FormatPowerMode(string? mode) => mode switch
+    {
+        "quiet" => "Quiet",
+        "default" => "Default",
+        "extreme" => "Extreme",
+        _ => UnknownValue
+    };
+
+    private static string FormatFanMode(string? mode) => mode switch
+    {
+        "auto" => "Auto",
+        "max" => "Max",
+        "custom" => "Custom",
+        _ => UnknownValue
+    };
+
+    private static string FormatContextMode(string mode, bool fan) =>
+        fan ? FormatFanMode(mode) : FormatPowerMode(mode);
+
+    private static string FormatSavedPowerMode(string? mode) => mode switch
+    {
+        "quiet" => "Saved: Quiet",
+        "default" => "Saved: Default",
+        "extreme" => "Saved: Extreme",
+        _ => "Not set"
+    };
+
+    private static string FormatSavedFanMode(string? mode, int? cpu, int? gpu) => mode switch
+    {
+        "auto" => "Saved: Auto",
+        "max" => "Saved: Max",
+        "custom" when cpu is int c && gpu is int g => $"Saved: Custom ({c}% CPU, {g}% GPU)",
+        "custom" => "Saved: Custom",
+        _ => "Not set"
+    };
 
     private const string ConfirmationPendingMessage =
         "The change was sent, but the worker did not confirm it. The control shows the last confirmed state.";
@@ -2182,8 +2487,43 @@ public sealed class MainViewModel : ObservableObject
             RaiseCalibrationEngagedChanged();
         }
 
+        SeedCustomFanSlidersFrom(snapshot);
         ValuesUpdated?.Invoke();
         RaiseAllPropertiesChanged();
+    }
+
+    // Slider positions follow the confirmed state until the user drags:
+    // each context's pair starts from that context's saved custom percents,
+    // then from the firmware percents, then 50. A slider the user has
+    // touched keeps their value across polls; once an Apply confirms, this
+    // reseeds it (and clears the dirty flag) from the fresh snapshot.
+    private void SeedCustomFanSlidersFrom(Snapshot snapshot)
+    {
+        var gaming = snapshot.Gaming;
+        if (!_acCpuSliderDirty)
+        {
+            _acCpuFanPercentInput = gaming?.DesiredAcFanCpu ?? gaming?.CpuFanPercent ?? 50;
+        }
+
+        if (!_acGpuSliderDirty)
+        {
+            _acGpuFanPercentInput = gaming?.DesiredAcFanGpu ?? gaming?.GpuFanPercent ?? 50;
+        }
+
+        if (!_dcCpuSliderDirty)
+        {
+            _dcCpuFanPercentInput = gaming?.DesiredDcFanCpu ?? gaming?.CpuFanPercent ?? 50;
+        }
+
+        if (!_dcGpuSliderDirty)
+        {
+            _dcGpuFanPercentInput = gaming?.DesiredDcFanGpu ?? gaming?.GpuFanPercent ?? 50;
+        }
+
+        _acCpuSliderDirty = false;
+        _acGpuSliderDirty = false;
+        _dcCpuSliderDirty = false;
+        _dcGpuSliderDirty = false;
     }
 
     // Converge the saved limit after a cycle ended outside the app: send the

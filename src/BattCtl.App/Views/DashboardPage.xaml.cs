@@ -82,11 +82,12 @@ public sealed partial class DashboardPage : Page
         SyncPerformanceSummary();
     }
 
-    // Power mode + fan mode only, matching the brief's "one small card" scope
-    // for Dashboard; the detail lives on the Performance page itself.
+    // Firmware power mode plus the active power context ("Default \u00B7 On
+    // charger"), text only; the detail and controls live on the
+    // Performance page itself.
     private void SyncPerformanceSummary()
     {
-        PerformanceSummary.Text = $"{ViewModel.PowerModeText} mode \u00B7 {ViewModel.FanModeText} fan";
+        PerformanceSummary.Text = ViewModel.PerformanceSummaryText;
     }
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)

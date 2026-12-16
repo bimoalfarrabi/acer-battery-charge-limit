@@ -5,6 +5,8 @@
       * registers the on-demand scheduled task "BattCtl" (SYSTEM, highest privileges, 60s cap)
       * registers the boot/resume scheduled task "BattCtlResume" (SYSTEM, highest privileges)
       * registers the battery-history sampler task "BattCtlHistory" (SYSTEM, every 5 min)
+      * registers the gaming power-context task "BattCtlPower" (SYSTEM, every 1 min;
+        applies the saved AC/DC gaming mode+fan preference for the active context)
       * registers the hidden on-demand recovery task "BattCtlRecovery"
         (SYSTEM, highest privileges, 60s cap; re-enables BattCtl without UAC)
       * creates C:\ProgramData\battctl\history and grants the invoking user read
@@ -32,6 +34,7 @@ $HistoryDir = Join-Path $DataDir 'history'
 $TaskName  = 'BattCtl'
 $ResumeTaskName = 'BattCtlResume'
 $HistoryTaskName = 'BattCtlHistory'
+$PowerTaskName = 'BattCtlPower'
 $RecoveryTaskName = 'BattCtlRecovery'
 $WorkerSrc = Join-Path $SourceDir 'battctl-worker.ps1'
 $WorkerDst = Join-Path $TargetDir 'battctl-worker.ps1'
@@ -179,6 +182,23 @@ Register-ScheduledTask -TaskName $HistoryTaskName -Action $historyAction -Princi
 # non-elevated `schtasks /query` for troubleshooting.
 Grant-TaskInteractiveUsersRun $HistoryTaskName
 
+# Gaming power-context apply: polls once a minute (gamingapply is idempotent
+# and writes only when the firmware differs from the saved preference for
+# the active context), so a charger plug/unplug applies the matching
+# preference within about a minute. Trade-off: up to ~1 minute of latency
+# after a power-source change, in exchange for no unverified event trigger.
+# The 60 s cap stays: one run reads telemetry + at most a few verified
+# writes. StartWhenAvailable covers wake-ups missed while asleep.
+$powerAction = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $WorkerDst + '" -Action gamingapply')
+$powerTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+    -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+$powerSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Seconds 60) -MultipleInstances IgnoreNew -StartWhenAvailable
+Register-ScheduledTask -TaskName $PowerTaskName -Action $powerAction -Principal $principal `
+    -Trigger $powerTrigger -Settings $powerSettings -Force -ErrorAction Stop | Out-Null
+Grant-TaskInteractiveUsersRun $PowerTaskName
+
 # Hidden on-demand recovery task: the app's only way to re-enable a disabled
 # BattCtl task without UAC. Trigger-only (the app runs it after writing a
 # nonce-tagged request) and never a user-facing background task; the worker's
@@ -200,6 +220,7 @@ Say ("  mailbox: $Mailbox")
 Say ("  task   : $TaskName  (SYSTEM / highest / on-demand)")
 Say ("  resume : $ResumeTaskName  (SYSTEM / highest / boot and resume)")
 Say ("  history: $HistoryTaskName  (SYSTEM / highest / sample every 5 min)")
+Say ("  power  : $PowerTaskName  (SYSTEM / highest / gamingapply every 1 min)")
 Say ''
 Say 'Test with:  battctl status (smoke test; a new terminal may be required for battctl to be found)'
 exit 0

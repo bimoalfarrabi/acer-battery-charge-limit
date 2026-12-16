@@ -125,6 +125,39 @@ public sealed class GamingInfo
     [JsonPropertyName("powerMode")]
     public string? PowerMode { get; set; }
 
+    // Per-context saved preferences (schema 6): what the user picked for
+    // the charger (AC) and for unplugged operation (DC). Null means the
+    // preference was never set for that context. The percents are only
+    // present when that context's saved fan mode is custom.
+    [JsonPropertyName("desiredAcMode")]
+    public string? DesiredAcMode { get; set; }
+
+    [JsonPropertyName("desiredDcMode")]
+    public string? DesiredDcMode { get; set; }
+
+    [JsonPropertyName("desiredAcFan")]
+    public string? DesiredAcFan { get; set; }
+
+    [JsonPropertyName("desiredDcFan")]
+    public string? DesiredDcFan { get; set; }
+
+    [JsonPropertyName("desiredAcFanCpu")]
+    public int? DesiredAcFanCpu { get; set; }
+
+    [JsonPropertyName("desiredAcFanGpu")]
+    public int? DesiredAcFanGpu { get; set; }
+
+    [JsonPropertyName("desiredDcFanCpu")]
+    public int? DesiredDcFanCpu { get; set; }
+
+    [JsonPropertyName("desiredDcFanGpu")]
+    public int? DesiredDcFanGpu { get; set; }
+
+    // The context the machine is in right now: "ac" on the charger, "dc"
+    // on battery, null when the worker did not report one.
+    [JsonPropertyName("powerContext")]
+    public string? PowerContext { get; set; }
+
     [JsonPropertyName("batteryBoost")]
     public bool? BatteryBoost { get; set; }
 

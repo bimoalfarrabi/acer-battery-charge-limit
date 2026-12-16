@@ -31,17 +31,36 @@
             <StackPanel Spacing="20"
                         Visibility="{x:Bind ViewModel.GamingPresent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
 
-                <!-- Firmware-reported error: small text, no controls disabled
-                     individually beyond what PowerModeControlsEnabled/
-                     FanModeControlsEnabled already gate. -->
+                <!-- Firmware-reported error: small text. The per-context
+                     controls below stay gated by their own enabled
+                     properties, which require no firmware error. -->
                 <TextBlock x:Name="GamingErrorBlock"
                            Style="{StaticResource CaptionSecondaryTextBlockStyle}"
                            TextWrapping="Wrap"
                            Visibility="{x:Bind ViewModel.GamingHasError, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
 
-                <!-- Power mode -->
+                <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                           TextWrapping="Wrap"
+                           Text="Settings are saved separately for the charger and for battery. The group marked Active now applies immediately; the other group is saved only." />
+
+                <!-- On charger (AC): saved preference for this context.
+                     Choosing here while on battery only saves; choosing
+                     while on the charger applies now. -->
                 <Border Style="{StaticResource CardBorderStyle}">
                     <StackPanel Spacing="10">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="On charger" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                            <TextBlock Grid.Column="1"
+                                       Text="Active now"
+                                       Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                       VerticalAlignment="Center"
+                                       Visibility="{x:Bind ViewModel.IsAcContext, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                        </Grid>
+
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -51,40 +70,37 @@
                             <ProgressRing Grid.Column="1"
                                           Width="16" Height="16"
                                           IsIndeterminate="True"
-                                          AutomationProperties.Name="Changing power mode"
-                                          Visibility="{x:Bind ViewModel.IsPowerModePending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                                          AutomationProperties.Name="Changing charger power mode"
+                                          Visibility="{x:Bind ViewModel.IsAcPowerModePending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
                         </Grid>
-                        <RadioButtons x:Name="PowerModeButtons"
-                                      IsEnabled="{x:Bind ViewModel.PowerModeControlsEnabled, Mode=OneWay}"
-                                      SelectionChanged="PowerModeButtons_SelectionChanged">
-                            <RadioButton x:Name="PowerModeQuiet" Tag="quiet"
-                                         IsChecked="{x:Bind ViewModel.IsPowerModeQuiet, Mode=OneWay}">
+                        <TextBlock Text="{x:Bind ViewModel.AcPowerModeSavedText, Mode=OneWay}"
+                                   Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                        <RadioButtons x:Name="AcPowerModeButtons"
+                                      IsEnabled="{x:Bind ViewModel.AcPowerModeControlsEnabled, Mode=OneWay}"
+                                      SelectionChanged="AcPowerModeButtons_SelectionChanged">
+                            <RadioButton Tag="quiet"
+                                         IsChecked="{x:Bind ViewModel.IsAcPowerModeQuiet, Mode=OneWay}">
                                 <StackPanel Spacing="2">
                                     <TextBlock Text="Quiet" Style="{ThemeResource BodyTextBlockStyle}" />
                                     <TextBlock Text="Lower power and fan noise" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
                                 </StackPanel>
                             </RadioButton>
-                            <RadioButton x:Name="PowerModeDefault" Tag="default"
-                                         IsChecked="{x:Bind ViewModel.IsPowerModeDefault, Mode=OneWay}">
+                            <RadioButton Tag="default"
+                                         IsChecked="{x:Bind ViewModel.IsAcPowerModeDefault, Mode=OneWay}">
                                 <StackPanel Spacing="2">
                                     <TextBlock Text="Default" Style="{ThemeResource BodyTextBlockStyle}" />
                                     <TextBlock Text="Balanced performance" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
                                 </StackPanel>
                             </RadioButton>
-                            <RadioButton x:Name="PowerModeExtreme" Tag="extreme"
-                                         IsChecked="{x:Bind ViewModel.IsPowerModeExtreme, Mode=OneWay}">
+                            <RadioButton Tag="extreme"
+                                         IsChecked="{x:Bind ViewModel.IsAcPowerModeExtreme, Mode=OneWay}">
                                 <StackPanel Spacing="2">
                                     <TextBlock Text="Extreme" Style="{ThemeResource BodyTextBlockStyle}" />
                                     <TextBlock Text="Maximum performance; loud" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
                                 </StackPanel>
                             </RadioButton>
                         </RadioButtons>
-                    </StackPanel>
-                </Border>
 
-                <!-- Fans -->
-                <Border Style="{StaticResource CardBorderStyle}">
-                    <StackPanel Spacing="10">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -94,25 +110,27 @@
                             <ProgressRing Grid.Column="1"
                                           Width="16" Height="16"
                                           IsIndeterminate="True"
-                                          AutomationProperties.Name="Changing fan mode"
-                                          Visibility="{x:Bind ViewModel.IsFanModePending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                                          AutomationProperties.Name="Changing charger fan mode"
+                                          Visibility="{x:Bind ViewModel.IsAcFanModePending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
                         </Grid>
+                        <TextBlock Text="{x:Bind ViewModel.AcFanModeSavedText, Mode=OneWay}"
+                                   Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
                         <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
                                    TextWrapping="Wrap"
                                    Text="CPU and GPU fans share one mode." />
-                        <RadioButtons x:Name="FanModeButtons"
-                                      IsEnabled="{x:Bind ViewModel.FanModeControlsEnabled, Mode=OneWay}"
-                                      SelectionChanged="FanModeButtons_SelectionChanged">
-                            <RadioButton x:Name="FanModeAuto" Content="Auto" Tag="auto"
-                                         IsChecked="{x:Bind ViewModel.IsFanModeAuto, Mode=OneWay}" />
-                            <RadioButton x:Name="FanModeMax" Content="Max" Tag="max"
-                                         IsChecked="{x:Bind ViewModel.IsFanModeMax, Mode=OneWay}" />
-                            <RadioButton x:Name="FanModeCustom" Content="Custom" Tag="custom"
-                                         IsChecked="{x:Bind ViewModel.IsFanModeCustom, Mode=OneWay}" />
+                        <RadioButtons x:Name="AcFanModeButtons"
+                                      IsEnabled="{x:Bind ViewModel.AcFanModeControlsEnabled, Mode=OneWay}"
+                                      SelectionChanged="AcFanModeButtons_SelectionChanged">
+                            <RadioButton Content="Auto" Tag="auto"
+                                         IsChecked="{x:Bind ViewModel.IsAcFanModeAuto, Mode=OneWay}" />
+                            <RadioButton Content="Max" Tag="max"
+                                         IsChecked="{x:Bind ViewModel.IsAcFanModeMax, Mode=OneWay}" />
+                            <RadioButton Content="Custom" Tag="custom"
+                                         IsChecked="{x:Bind ViewModel.IsAcFanModeCustom, Mode=OneWay}" />
                         </RadioButtons>
 
                         <StackPanel Spacing="10"
-                                    Visibility="{x:Bind ViewModel.IsFanModeCustom, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    Visibility="{x:Bind ViewModel.IsAcFanModeCustom, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
                             <StackPanel Spacing="2">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -120,12 +138,12 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="CPU fan" Style="{StaticResource DetailLabelStyle}" />
-                                    <TextBlock Grid.Column="1" x:Name="CpuFanCurrentValue" Style="{StaticResource DetailValueStyle}" />
+                                    <TextBlock Grid.Column="1" x:Name="AcCpuFanCurrentValue" Style="{StaticResource DetailValueStyle}" />
                                 </Grid>
-                                <Slider x:Name="CpuFanSlider"
+                                <Slider x:Name="AcCpuFanSlider"
                                         Minimum="20" Maximum="100"
-                                        IsEnabled="{x:Bind ViewModel.CustomFanControlsEnabled, Mode=OneWay}"
-                                        Value="{x:Bind ViewModel.CpuFanPercentInput, Mode=TwoWay}" />
+                                        IsEnabled="{x:Bind ViewModel.AcCustomFanControlsEnabled, Mode=OneWay}"
+                                        Value="{x:Bind ViewModel.AcCpuFanPercentInput, Mode=TwoWay}" />
                             </StackPanel>
                             <StackPanel Spacing="2">
                                 <Grid>
@@ -134,30 +152,173 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="GPU fan" Style="{StaticResource DetailLabelStyle}" />
-                                    <TextBlock Grid.Column="1" x:Name="GpuFanCurrentValue" Style="{StaticResource DetailValueStyle}" />
+                                    <TextBlock Grid.Column="1" x:Name="AcGpuFanCurrentValue" Style="{StaticResource DetailValueStyle}" />
                                 </Grid>
-                                <Slider x:Name="GpuFanSlider"
+                                <Slider x:Name="AcGpuFanSlider"
                                         Minimum="20" Maximum="100"
-                                        IsEnabled="{x:Bind ViewModel.CustomFanControlsEnabled, Mode=OneWay}"
-                                        Value="{x:Bind ViewModel.GpuFanPercentInput, Mode=TwoWay}" />
+                                        IsEnabled="{x:Bind ViewModel.AcCustomFanControlsEnabled, Mode=OneWay}"
+                                        Value="{x:Bind ViewModel.AcGpuFanPercentInput, Mode=TwoWay}" />
                             </StackPanel>
                             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                 <Button Content="Apply"
-                                        IsEnabled="{x:Bind ViewModel.CustomFanControlsEnabled, Mode=OneWay}"
-                                        Click="ApplyCustomFan_Click" />
+                                        IsEnabled="{x:Bind ViewModel.AcCustomFanControlsEnabled, Mode=OneWay}"
+                                        Click="ApplyAcCustomFan_Click" />
                                 <ProgressRing Width="16" Height="16"
                                               IsIndeterminate="True"
-                                              AutomationProperties.Name="Applying custom fan percent"
-                                              Visibility="{x:Bind ViewModel.IsCustomFanPending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                                              AutomationProperties.Name="Applying charger custom fan percent"
+                                              Visibility="{x:Bind ViewModel.IsAcCustomFanPending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
                             </StackPanel>
                         </StackPanel>
                     </StackPanel>
                 </Border>
 
-                <!-- Monitoring -->
+                <!-- On battery (DC): saved preference for this context.
+                     Choosing here while on the charger only saves;
+                     choosing while on battery applies now. -->
+                <Border Style="{StaticResource CardBorderStyle}">
+                    <StackPanel Spacing="10">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="On battery" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                            <TextBlock Grid.Column="1"
+                                       Text="Active now"
+                                       Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                       VerticalAlignment="Center"
+                                       Visibility="{x:Bind ViewModel.IsDcContext, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                        </Grid>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Power mode" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                            <ProgressRing Grid.Column="1"
+                                          Width="16" Height="16"
+                                          IsIndeterminate="True"
+                                          AutomationProperties.Name="Changing battery power mode"
+                                          Visibility="{x:Bind ViewModel.IsDcPowerModePending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                        </Grid>
+                        <TextBlock Text="{x:Bind ViewModel.DcPowerModeSavedText, Mode=OneWay}"
+                                   Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                        <RadioButtons x:Name="DcPowerModeButtons"
+                                      IsEnabled="{x:Bind ViewModel.DcPowerModeControlsEnabled, Mode=OneWay}"
+                                      SelectionChanged="DcPowerModeButtons_SelectionChanged">
+                            <RadioButton Tag="quiet"
+                                         IsChecked="{x:Bind ViewModel.IsDcPowerModeQuiet, Mode=OneWay}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Quiet" Style="{ThemeResource BodyTextBlockStyle}" />
+                                    <TextBlock Text="Lower power and fan noise" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                                </StackPanel>
+                            </RadioButton>
+                            <RadioButton Tag="default"
+                                         IsChecked="{x:Bind ViewModel.IsDcPowerModeDefault, Mode=OneWay}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Default" Style="{ThemeResource BodyTextBlockStyle}" />
+                                    <TextBlock Text="Balanced performance" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                                </StackPanel>
+                            </RadioButton>
+                            <RadioButton Tag="extreme"
+                                         IsChecked="{x:Bind ViewModel.IsDcPowerModeExtreme, Mode=OneWay}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Extreme" Style="{ThemeResource BodyTextBlockStyle}" />
+                                    <TextBlock Text="Maximum performance; loud" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                                </StackPanel>
+                            </RadioButton>
+                        </RadioButtons>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Fans" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                            <ProgressRing Grid.Column="1"
+                                          Width="16" Height="16"
+                                          IsIndeterminate="True"
+                                          AutomationProperties.Name="Changing battery fan mode"
+                                          Visibility="{x:Bind ViewModel.IsDcFanModePending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                        </Grid>
+                        <TextBlock Text="{x:Bind ViewModel.DcFanModeSavedText, Mode=OneWay}"
+                                   Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                        <TextBlock Style="{StaticResource CaptionSecondaryTextBlockStyle}"
+                                   TextWrapping="Wrap"
+                                   Text="CPU and GPU fans share one mode." />
+                        <RadioButtons x:Name="DcFanModeButtons"
+                                      IsEnabled="{x:Bind ViewModel.DcFanModeControlsEnabled, Mode=OneWay}"
+                                      SelectionChanged="DcFanModeButtons_SelectionChanged">
+                            <RadioButton Content="Auto" Tag="auto"
+                                         IsChecked="{x:Bind ViewModel.IsDcFanModeAuto, Mode=OneWay}" />
+                            <RadioButton Content="Max" Tag="max"
+                                         IsChecked="{x:Bind ViewModel.IsDcFanModeMax, Mode=OneWay}" />
+                            <RadioButton Content="Custom" Tag="custom"
+                                         IsChecked="{x:Bind ViewModel.IsDcFanModeCustom, Mode=OneWay}" />
+                        </RadioButtons>
+
+                        <StackPanel Spacing="10"
+                                    Visibility="{x:Bind ViewModel.IsDcFanModeCustom, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <StackPanel Spacing="2">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="CPU fan" Style="{StaticResource DetailLabelStyle}" />
+                                    <TextBlock Grid.Column="1" x:Name="DcCpuFanCurrentValue" Style="{StaticResource DetailValueStyle}" />
+                                </Grid>
+                                <Slider x:Name="DcCpuFanSlider"
+                                        Minimum="20" Maximum="100"
+                                        IsEnabled="{x:Bind ViewModel.DcCustomFanControlsEnabled, Mode=OneWay}"
+                                        Value="{x:Bind ViewModel.DcCpuFanPercentInput, Mode=TwoWay}" />
+                            </StackPanel>
+                            <StackPanel Spacing="2">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="GPU fan" Style="{StaticResource DetailLabelStyle}" />
+                                    <TextBlock Grid.Column="1" x:Name="DcGpuFanCurrentValue" Style="{StaticResource DetailValueStyle}" />
+                                </Grid>
+                                <Slider x:Name="DcGpuFanSlider"
+                                        Minimum="20" Maximum="100"
+                                        IsEnabled="{x:Bind ViewModel.DcCustomFanControlsEnabled, Mode=OneWay}"
+                                        Value="{x:Bind ViewModel.DcGpuFanPercentInput, Mode=TwoWay}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <Button Content="Apply"
+                                        IsEnabled="{x:Bind ViewModel.DcCustomFanControlsEnabled, Mode=OneWay}"
+                                        Click="ApplyDcCustomFan_Click" />
+                                <ProgressRing Width="16" Height="16"
+                                              IsIndeterminate="True"
+                                              AutomationProperties.Name="Applying battery custom fan percent"
+                                              Visibility="{x:Bind ViewModel.IsDcCustomFanPending, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Monitoring: firmware state right now, including the
+                     active power context. The cards above show saved
+                     preferences; these rows show what is running. -->
                 <Border Style="{StaticResource CardBorderStyle}">
                     <StackPanel Spacing="10">
                         <TextBlock Text="Monitoring" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                        <Grid>
+                            <TextBlock Text="Power context" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="PowerContextValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="Power mode (current)" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="PowerModeCurrentValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="Fans (current)" Style="{StaticResource DetailLabelStyle}" />
+                            <TextBlock x:Name="FanModeCurrentValue" Style="{StaticResource DetailValueStyle}" />
+                        </Grid>
                         <Grid>
                             <TextBlock Text="CPU temperature" Style="{StaticResource DetailLabelStyle}" />
                             <TextBlock x:Name="CpuTempValue" Style="{StaticResource DetailValueStyle}" />

@@ -27,7 +27,8 @@ The CLI (`battctl.ps1` / `battctl.cmd`) stays byte-compatible. The UI adds the
 `snapshot`, `gpu:*` and `gaming:*` worker commands and does not change any
 existing one. The
 history sampler adds a direct-mode `sample` command; it is never part of the
-mailbox.
+mailbox. The gaming power-context apply adds a direct-mode `gamingapply`
+command; it is never part of the mailbox either.
 
 ## Mailbox protocol (v2, backward compatible)
 
@@ -45,7 +46,11 @@ mailbox.
 `gaming:mode:extreme`, `gaming:fan:auto`, `gaming:fan:max`,
 `gaming:fan:custom:<cpuPercent>:<gpuPercent>` (each percent an integer
 20..100; the CLI accepts the same single-token form and the worker
-re-validates it), plus the app-only management commands
+re-validates it), plus the per-power-context forms
+`gaming:mode:<ac|dc>:<quiet|default|extreme>`,
+`gaming:fan:<ac|dc>:auto|max` and
+`gaming:fan:<ac|dc>:custom:<cpuPercent>:<gpuPercent>` (see "Gaming power
+contexts" below), plus the app-only management commands
 `task:enable:<name>`, `task:disable:<name>`, `service:auto:<id>` and
 `service:manual:<id>` (below).
 
@@ -79,7 +84,7 @@ Exit codes are unchanged from v1:
 | 2 | `BatteryControl` instance absent (firmware has no charge limit); no NVIDIA dGPU found (`gpu:*`); no `AcerGamingFunction` instance (`gaming:*`) |
 | 3 | front end timed out waiting for the task |
 | 4 | bad request / mailbox or task missing |
-| 5 | refused by a safety guard (`gpu:off` while the GPU drives a display, or with no other live adapter; `gaming:mode:*` / `gaming:fan:*` while AC is not connected or a readable battery percent is below 40) |
+| 5 | refused by a safety guard (`gpu:off` while the GPU drives a display, or with no other live adapter; a manual `gaming:mode:*` / `gaming:fan:*` write to the **active** power context while AC is not connected or a readable battery percent is below 40. Saving a preference for the inactive context never refuses; see "Gaming power contexts") |
 | 6 | refused by a calibration guard: a confirmed-active cycle, calibration not supported, or a refused precondition (AC offline, battery absent). An unknown/unreadable control state is not exit 6 — it is exit 1 |
 | 7 | management refused: the named task or service is unknown, denied, protected, unsupported, or its recovery precondition is missing. No write was attempted |
 
@@ -163,7 +168,7 @@ The UI parses line 2 and ignores the rest. Shape:
 
 ```json
 {
-  "schema": 5,
+  "schema": 6,
   "limitOn": true,
   "desired": true,
   "supported": true,
@@ -205,6 +210,15 @@ The UI parses line 2 and ignores the rest. Shape:
     "cpuFanPercent": 50,
     "gpuFanPercent": 50,
     "coolBoost": null,
+    "desiredAcMode": null,
+    "desiredDcMode": null,
+    "desiredAcFan": null,
+    "desiredDcFan": null,
+    "desiredAcFanCpu": null,
+    "desiredAcFanGpu": null,
+    "desiredDcFanCpu": null,
+    "desiredDcFanGpu": null,
+    "powerContext": "ac",
     "error": null
   },
   "restoreLog": [
@@ -228,10 +242,11 @@ and the charge-limit restore must never gain that failure mode. `gpu:off` is
 refused (exit 5) when the NVIDIA adapter is driving a display or when no other
 adapter is; `gpu:on` never refuses.
 
-### Gaming (`AcerGamingFunction`, schema 5)
+### Gaming (`AcerGamingFunction`, schema 5; power contexts since schema 6)
 
 The `gaming` object is additive since schema 5; old apps ignore it and new
-apps tolerate its absence. All 14 keys are always present; `null` means
+apps tolerate its absence. All 14 firmware keys are always present, plus the
+nine schema-6 keys listed under "Gaming power contexts" below; `null` means
 unknown and is never coerced to `false` or `0`:
 
 - `present` is `false` only when the `root\WMI:AcerGamingFunction` instance
@@ -286,14 +301,92 @@ the message — success is never claimed on an unverified write.
   silently roll back (only in the failure message it states that no rollback
   was attempted); the next explicit command is the recovery path.
 
-Safety guard (all gaming writes, before any `Set*` call): AC must be
-connected and, when a percent is readable, the battery must be at 40% or
-more — otherwise exit 5 with a `REFUSED: ...` message naming the missing
+Safety guard (manual gaming writes to the **active** power context only,
+before any `Set*` call): AC must be connected and, when a percent is
+readable, the battery must be at 40% or more — otherwise exit 5 with a `REFUSED: ...` message naming the missing
 condition. The guard reads `Get-BatteryTelemetry` (the same source as the
 snapshot); an unknown `powerOnline` refuses, an unknown percent does not.
 Gaming exit codes: 0 ok | 1 provider/WMI failure or read-back mismatch |
 2 `AcerGamingFunction` absent | 4 bad request (unknown mode, percent
-outside 20..100) | 5 refused by the power guard.
+outside 20..100) | 5 refused by the power guard (manual writes to the
+active context only; saving an inactive-context preference and the
+automatic `gamingapply` path are never refused by it).
+
+#### Gaming power contexts (AC/DC, schema 6)
+
+Mode and fan each have a saved preference **per power context** (charger
+`ac` vs battery `dc`), applied automatically when the power source
+changes. Preferences live in `C:\ProgramData\battctl`, one UTF-8-no-BOM
+value per file, written by the worker only (same shape as `desired.txt`):
+
+```
+gaming-mode-ac.txt   gaming-mode-dc.txt   quiet | default | extreme
+gaming-fan-ac.txt    gaming-fan-dc.txt    auto | max | custom:<cpu>:<gpu>
+```
+
+An absent, empty or invalid file reads as "no preference" (`null` in the
+snapshot); it is never guessed. Custom percents are validated to 20..100
+when a preference is written, and again when a file is read.
+
+Addressing. A context-less command (`gaming:mode:quiet`, `gaming:fan:auto`,
+`gaming:fan:custom:50:60`) targets the **active** context: it applies now
+under the power guard above and, once the write verifies, saves the value
+as that context's preference. An explicit-context command
+(`gaming:mode:dc:quiet`, `gaming:fan:ac:custom:50:60`, ...) behaves the
+same when its context is the active one; when it is **not**, it only saves
+the file and exits `0` with a "saved for when on battery/charger; not
+applied now" message. Save-only never consults the instance check or the
+power guard — saving a DC preference while on AC (or below 40%) is the
+normal case. Exit codes are unchanged: `0` ok (including saved-only) |
+`1` provider failure or read-back mismatch (nothing is saved) |
+`2` `AcerGamingFunction` absent (only when applying now) | `4` bad request
+(unknown mode, or a custom percent outside 20..100 — before any write or
+save) | `5` power-guard refusal (only a manual write to the active
+context). `gaming:status`'s line additionally carries `powerContext=`
+(`ac`/`dc`/empty) and the saved `desiredAcMode=` / `desiredDcMode=` /
+`desiredFans=` values.
+
+Snapshot (schema 6). The 14 firmware keys keep their schema-5 meaning —
+current firmware values, never preferences. Nine keys are added, all
+`null` when unknown or unset: `desiredAcMode` / `desiredDcMode`
+(`quiet`|`default`|`extreme`), `desiredAcFan` / `desiredDcFan`
+(`auto`|`max`|`custom`), `desiredAcFanCpu` / `desiredAcFanGpu` /
+`desiredDcFanCpu` / `desiredDcFanGpu` (int, only when that context's fan
+is `custom`), and `powerContext` (`ac`|`dc` from
+`Get-BatteryTelemetry.powerOnline`, `null` when the power state is
+unknown). Pre-policy snapshots simply lack the keys; old apps ignore them.
+
+Automatic apply (`gamingapply`). Direct mode only
+(`battctl-worker.ps1 -Action gamingapply`), never the mailbox. It reads
+the active context from `powerOnline` (`null` context is an exit-0 no-op —
+unknown never guesses), loads that context's saved mode+fan, and compares
+it with a firmware read-back under the firmware lock, writing only what
+differs (mode via `SetGamingMiscSetting`, fan via behavior and, for
+custom, speeds) with the usual read-back verify. No saved preference or
+no `AcerGamingFunction` instance is an exit-0 no-op, so the task never
+errors a machine without the feature. The AC/40% guard does **not** apply
+here — the DC preference exists to be applied unplugged, at any percent —
+but verify still applies: a mismatch is exit `1` naming the actual
+firmware state, with no silent rollback (same as a manual custom fan
+write). The `BattCtlPower` SYSTEM task (registered by
+`battctl-install.ps1`, removed by `installer/unprovision.ps1`; the
+preference files survive a default uninstall with the rest of
+`C:\ProgramData\battctl`) runs it every minute — `AllowStartIfOnBatteries`
++ `DontStopIfGoingOnBatteries`, 60 s cap, `IgnoreNew`, `StartWhenAvailable`.
+Trade-off, stated plainly: an unverified event trigger was rejected in
+favour of this 1-minute poll, so a plug/unplug takes effect within about
+a minute; the poll is cheap because `gamingapply` writes only on a real
+difference. The boot/resume `restore` path (below) also covers the
+power-on case immediately.
+
+Boot/resume. `-Action restore` first restores the charge limit exactly
+as before (same exits), then applies the active context's gaming
+preference with the same no-guard `gamingapply` semantics. A gaming
+failure is logged to `restore.log` and appended to the restore message
+but **never** changes the exit code — the resume task stays green on the
+charge-limit restore alone. With no saved `desired.txt` there is nothing
+to restore, and the gaming apply still runs and governs the exit code
+(exit `0` when there is no preference or no gaming interface).
 
 ### Calibration
 
@@ -468,7 +561,7 @@ record per sample to `C:\ProgramData\battctl\history\battery-yyyyMMdd.jsonl`,
 keeps 90 days, and never touches the mailbox or `BatteryControl`. The app reads
 the files read-only through `Services/HistoryStore.cs`.
 
-- Record schema v1 is separate from snapshot schema 5: `v`, `t` (UTC), `pct`,
+- Record schema v1 is separate from snapshot schema 6: `v`, `t` (UTC), `pct`,
   `state`, `ac`, `rateMw`, `remMWh`, `fullMWh`, `designMWh`, `cycleCount`,
   `limitSet`.
 - `limitSet` comes from `desired.txt`; it means "the 80% limit was set", not a

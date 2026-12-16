@@ -210,6 +210,11 @@ battctl gpu:on     # enable the NVIDIA dGPU
 battctl gpu:off    # disable the NVIDIA dGPU (refused if it drives a display)
 battctl calibration:status # show calibration support and both firmware bits
 battctl calibration:off    # stop a running calibration and restore the limit
+battctl gaming:status      # gaming mode/fan state + saved AC/DC preferences
+battctl gaming:mode:quiet  # mode now, saved for the current power context
+battctl gaming:mode:dc:quiet # save a mode for battery only (applied on unplug)
+battctl gaming:fan:custom:50:60 # custom fans now + saved for current context
+battctl gaming:fan:ac:max  # save max fans for the charger only
 ```
 
 `battctl gpu:off` refuses with exit `5` when the NVIDIA GPU is driving a display or
@@ -219,6 +224,15 @@ not expose it — start a calibration from the app. `battctl calibration:off` is
 idempotent and exits `0` when calibration is not already active; it still
 restores a valid saved limit. Only a guard refusal exits `6`. `calibration:status`
 works whether calibration is running or not.
+
+`battctl gaming:*` remembers the mode and fan **per power context**: name
+one with `:ac:` / `:dc:` (`gaming:mode:dc:quiet`, `gaming:fan:ac:custom:50:60`)
+or omit it to mean the context active right now. Naming the inactive context
+only saves the preference; it is applied automatically within about a minute
+of plugging or unplugging (the `BattCtlPower` task) and at boot/resume.
+Changing the active context by hand still needs the charger plugged in and
+the battery at 40% or more (exit `5`); a saved preference applies on battery
+with no such guard.
 
 `battctl on` and `battctl off` remember your choice in
 `C:\ProgramData\battctl\desired.txt`. The saved state is re-applied automatically after

@@ -34,8 +34,16 @@ public sealed partial class PerformancePage : Page
     {
         GamingErrorBlock.Text = ViewModel.GamingErrorText;
 
-        ValueFade.SetText(CpuFanCurrentValue, ViewModel.CpuFanPercentText);
-        ValueFade.SetText(GpuFanCurrentValue, ViewModel.GpuFanPercentText);
+        // Custom slider rows carry the confirmed firmware percents, so the
+        // thumb position can be read against what the fans are doing now.
+        ValueFade.SetText(AcCpuFanCurrentValue, ViewModel.CpuFanPercentText);
+        ValueFade.SetText(AcGpuFanCurrentValue, ViewModel.GpuFanPercentText);
+        ValueFade.SetText(DcCpuFanCurrentValue, ViewModel.CpuFanPercentText);
+        ValueFade.SetText(DcGpuFanCurrentValue, ViewModel.GpuFanPercentText);
+
+        ValueFade.SetText(PowerContextValue, ViewModel.PowerContextText);
+        ValueFade.SetText(PowerModeCurrentValue, ViewModel.PowerModeText);
+        ValueFade.SetText(FanModeCurrentValue, ViewModel.FanModeText);
         ValueFade.SetText(CpuTempValue, ViewModel.CpuTempText);
         ValueFade.SetText(GpuTempValue, ViewModel.GpuTempText);
         ValueFade.SetText(CpuFanDetailValue, ViewModel.CpuFanRpmText);
@@ -64,29 +72,54 @@ public sealed partial class PerformancePage : Page
         GamingInfoBar.IsOpen = ViewModel.HasGamingMessage;
     }
 
-    private void PowerModeButtons_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void AcPowerModeButtons_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (PowerModeButtons.SelectedItem is not RadioButton { Tag: string mode })
+        if (AcPowerModeButtons.SelectedItem is not RadioButton { Tag: string mode })
         {
             return;
         }
 
-        _ = ViewModel.RequestPowerModeAsync(mode);
+        _ = ViewModel.RequestPowerModeAsync("ac", mode);
     }
 
-    private void FanModeButtons_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void DcPowerModeButtons_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (FanModeButtons.SelectedItem is not RadioButton { Tag: string mode })
+        if (DcPowerModeButtons.SelectedItem is not RadioButton { Tag: string mode })
         {
             return;
         }
 
-        _ = ViewModel.RequestFanModeAsync(mode);
+        _ = ViewModel.RequestPowerModeAsync("dc", mode);
     }
 
-    private void ApplyCustomFan_Click(object sender, RoutedEventArgs e)
+    private void AcFanModeButtons_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        _ = ViewModel.RequestCustomFanAsync(ViewModel.CpuFanPercentInput, ViewModel.GpuFanPercentInput);
+        if (AcFanModeButtons.SelectedItem is not RadioButton { Tag: string mode })
+        {
+            return;
+        }
+
+        _ = ViewModel.RequestFanModeAsync("ac", mode);
+    }
+
+    private void DcFanModeButtons_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (DcFanModeButtons.SelectedItem is not RadioButton { Tag: string mode })
+        {
+            return;
+        }
+
+        _ = ViewModel.RequestFanModeAsync("dc", mode);
+    }
+
+    private void ApplyAcCustomFan_Click(object sender, RoutedEventArgs e)
+    {
+        _ = ViewModel.RequestCustomFanAsync("ac", ViewModel.AcCpuFanPercentInput, ViewModel.AcGpuFanPercentInput);
+    }
+
+    private void ApplyDcCustomFan_Click(object sender, RoutedEventArgs e)
+    {
+        _ = ViewModel.RequestCustomFanAsync("dc", ViewModel.DcCpuFanPercentInput, ViewModel.DcGpuFanPercentInput);
     }
 
     private void GamingInfoBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)

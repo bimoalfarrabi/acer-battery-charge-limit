@@ -58,31 +58,75 @@ public sealed class BattCtlClient
         {
             throw new ArgumentOutOfRangeException(nameof(command), command,
                 "Command must be on, off, toggle, status, gpu:status, gpu:on, gpu:off, calibration:on, calibration:off, calibration:status, " +
-                "gaming:status, gaming:mode:quiet, gaming:mode:default, gaming:mode:extreme, gaming:fan:auto, gaming:fan:max, or gaming:fan:custom:<cpu>:<gpu>.");
+                "gaming:status, gaming:mode:<quiet|default|extreme>, gaming:mode:<ac|dc>:<quiet|default|extreme>, " +
+                "gaming:fan:<auto|max>, gaming:fan:<ac|dc>:<auto|max>, or gaming:fan:<ac|dc>:custom:<cpu>:<gpu>.");
         }
 
         var result = await ExecuteAsync(command, cancellationToken, allowSnapshotDegraded: false).ConfigureAwait(false);
         return new BattCtlResult(result.ExitCode, string.Join(Environment.NewLine, result.PayloadLines));
     }
 
-    // gaming:fan:custom:<cpu>:<gpu> carries two validated percents (20..100);
-    // every other command is an exact literal match.
+    // Per-context gaming commands (gaming:mode:<ac|dc>:<mode>, the fan
+    // equivalents) name the context the preference applies to. The
+    // context-free forms stay on the whitelist for the CLI, but the UI
+    // writes the explicit-context forms so a pending preference can never
+    // land on whichever context happens to be active at send time.
+    // Custom forms carry two validated percents (20..100); the rest are
+    // exact literal matches.
     private static bool IsKnownCommand(string command)
     {
         if (command is "on" or "off" or "toggle" or "status" or "gpu:status" or "gpu:on" or "gpu:off"
             or "calibration:on" or "calibration:off" or "calibration:status"
             or "gaming:status" or "gaming:mode:quiet" or "gaming:mode:default" or "gaming:mode:extreme"
-            or "gaming:fan:auto" or "gaming:fan:max")
+            or "gaming:fan:auto" or "gaming:fan:max"
+            or "gaming:mode:ac:quiet" or "gaming:mode:ac:default" or "gaming:mode:ac:extreme"
+            or "gaming:mode:dc:quiet" or "gaming:mode:dc:default" or "gaming:mode:dc:extreme"
+            or "gaming:fan:ac:auto" or "gaming:fan:ac:max"
+            or "gaming:fan:dc:auto" or "gaming:fan:dc:max")
         {
             return true;
         }
 
-        if (!command.StartsWith("gaming:fan:custom:", StringComparison.Ordinal))
+        const string customPrefix = "gaming:fan:";
+        if (!command.StartsWith(customPrefix, StringComparison.Ordinal))
         {
             return false;
         }
 
-        var parts = command["gaming:fan:custom:".Length..].Split(':');
+        var rest = command[customPrefix.Length..];
+        // gaming:fan:<ac|dc>:custom:<cpu>:<gpu>
+        if (rest is "ac:custom" or "dc:custom")
+        {
+            return false;
+        }
+
+        return IsCustomFanTail(rest);
+    }
+
+    private static bool IsCustomFanTail(string rest)
+    {
+        // Context-free legacy form: gaming:fan:custom:<cpu>:<gpu>.
+        if (rest.StartsWith("custom:", StringComparison.Ordinal))
+        {
+            return IsValidCustomPair(rest["custom:".Length..]);
+        }
+
+        // Explicit-context form: gaming:fan:<ac|dc>:custom:<cpu>:<gpu>.
+        foreach (var context in new[] { "ac", "dc" })
+        {
+            var prefix = context + ":custom:";
+            if (rest.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return IsValidCustomPair(rest[prefix.Length..]);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsValidCustomPair(string tail)
+    {
+        var parts = tail.Split(':');
         return parts.Length == 2
             && int.TryParse(parts[0], out var cpu) && cpu is >= 20 and <= 100
             && int.TryParse(parts[1], out var gpu) && gpu is >= 20 and <= 100;

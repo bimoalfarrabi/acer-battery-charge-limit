@@ -1,8 +1,12 @@
 param(
-    [ValidateSet('', 'status', 'on', 'off', 'toggle', 'restore', 'snapshot', 'sample', 'recovery',
+    [ValidateSet('', 'status', 'on', 'off', 'toggle', 'restore', 'snapshot', 'sample', 'recovery', 'gamingapply',
         'gpu:status', 'gpu:on', 'gpu:off',
         'gaming:status', 'gaming:mode:quiet', 'gaming:mode:default', 'gaming:mode:extreme',
-        'gaming:fan:auto', 'gaming:fan:max', 'gaming:fan:custom:*')]
+        'gaming:mode:ac:quiet', 'gaming:mode:ac:default', 'gaming:mode:ac:extreme',
+        'gaming:mode:dc:quiet', 'gaming:mode:dc:default', 'gaming:mode:dc:extreme',
+        'gaming:fan:auto', 'gaming:fan:max', 'gaming:fan:ac:auto', 'gaming:fan:ac:max',
+        'gaming:fan:dc:auto', 'gaming:fan:dc:max', 'gaming:fan:custom:*', 'gaming:fan:ac:custom:*',
+        'gaming:fan:dc:custom:*')]
     [string]$Action = ''
 )
 
@@ -28,7 +32,11 @@ param(
                                   gpu:status,gpu:on,gpu:off,
                                   gaming:status,gaming:mode:quiet,gaming:mode:default,
                                   gaming:mode:extreme,gaming:fan:auto,gaming:fan:max,
-                                  gaming:fan:custom:<cpuPercent>:<gpuPercent>}
+                                  gaming:fan:custom:<cpuPercent>:<gpuPercent>,
+                                  plus the per-power-context forms
+                                  gaming:mode:<ac|dc>:<quiet|default|extreme>,
+                                  gaming:fan:<ac|dc>:auto, gaming:fan:<ac|dc>:max,
+                                  gaming:fan:<ac|dc>:custom:<cpuPercent>:<gpuPercent>}
                       plus the app-only management commands (never exposed by
                       battctl.ps1; see "Services & Startup" in the spec):
                                   task:enable:<BattCtl|BattCtlHistory|BattCtlResume>
@@ -39,7 +47,8 @@ param(
     Exit: 0 ok | 1 wmi/provider failure | 2 feature absent (or no NVIDIA dGPU for gpu:*;
           or no AcerGamingFunction instance for gaming:*)
           | 4 bad request | 5 refused by a safety guard (gpu:* display guard, or the
-            gaming:* AC/battery guard)
+            gaming:* manual-write-to-active-context power guard; saving an
+            inactive-context preference and gamingapply are never refused)
           | 6 refused while a battery calibration cycle is running
           | 7 management refused: the named task or service is unknown, denied,
             protected, unsupported, or its recovery precondition is missing;
@@ -64,6 +73,12 @@ param(
     (present / powerMode / batteryBoost / cpuTempC / gpuTempC / systemTempC /
     cpuFanRpm / gpuFanRpm / cpuFanMode / gpuFanMode / cpuFanPercent /
     gpuFanPercent / coolBoost / error; null means unknown, never coerced).
+
+    Snapshot schema 6 adds per-power-context gaming preferences to the
+    "gaming" object (desiredAcMode / desiredDcMode / desiredAcFan /
+    desiredDcFan / desiredAcFanCpu / desiredAcFanGpu / desiredDcFanCpu /
+    desiredDcFanGpu / powerContext; all null when no preference is saved).
+    The firmware fields keep their schema-5 meaning: current values only.
 #>
 $ErrorActionPreference = 'Stop'
 
@@ -109,6 +124,229 @@ function Direct-Exit([int]$code, [string]$message) {
 function Save-DesiredState([int]$state) {
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     [IO.File]::WriteAllText($DesiredPath, [string]$state, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# ---------------- Gaming power-context preferences --------------------------
+# One preferred gaming mode and fan behavior per power context (AC / DC),
+# stored like the charge-limit desired.txt: UTF-8 no BOM, one value per
+# file in $DataDir. gamingapply (the BattCtlPower task and the restore
+# path) applies the active context's preferences; the manual commands
+# save them. An absent, empty or invalid file reads as $null (no
+# preference) - never as a guessed value.
+
+function Get-GamingPreferencePath([string]$Kind, [string]$Context) {
+    return Join-Path $DataDir ('gaming-{0}-{1}.txt' -f $Kind, $Context)
+}
+
+function Save-GamingPreference([string]$Kind, [string]$Context, [string]$Value) {
+    # Callers validate first; this writes exactly what it is given.
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    [IO.File]::WriteAllText((Get-GamingPreferencePath $Kind $Context), $Value, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Read-GamingPreference([string]$Kind, [string]$Context) {
+    # Validated content or $null. Mode: quiet|default|extreme. Fan: auto,
+    # max, or custom:<cpu>:<gpu> with both percents in 20..100 (the file is
+    # only ever written with validated values; anything else is ignored).
+    $text = $null
+    try { $text = [IO.File]::ReadAllText((Get-GamingPreferencePath $Kind $Context)) } catch { return $null }
+    if ($null -eq $text) { return $null }
+    $text = $text.Trim()
+    if ($Kind -eq 'mode') {
+        if ($text -in @('quiet', 'default', 'extreme')) { return $text }
+        return $null
+    }
+    if ($text -in @('auto', 'max')) { return $text }
+    $customFileMatch = [regex]::Match($text, '^custom:(\d+):(\d+)$')
+    if ($customFileMatch.Success) {
+        $cpuFile = [int]$customFileMatch.Groups[1].Value
+        $gpuFile = [int]$customFileMatch.Groups[2].Value
+        if ($cpuFile -ge 20 -and $cpuFile -le 100 -and $gpuFile -ge 20 -and $gpuFile -le 100) { return $text }
+    }
+    return $null
+}
+
+function Get-GamingPowerContext {
+    # Active context from the battery telemetry: 'ac' / 'dc', or $null when
+    # the power state is unknown. Unknown never guesses a context.
+    $telemetry = Get-BatteryTelemetry
+    if ($telemetry.powerOnline -eq $true) { return 'ac' }
+    if ($telemetry.powerOnline -eq $false) { return 'dc' }
+    return $null
+}
+
+function Get-GamingDesiredSnapshot {
+    # The schema-6 desired* + powerContext fields. Dict values are $null
+    # when the preference file is absent/empty/invalid. Fan cpu/gpu are
+    # set only when that context's fan is custom. powerOnly $null when the
+    # power state is unknown.
+    $desired = [ordered]@{
+        desiredAcMode = $null
+        desiredDcMode = $null
+        desiredAcFan = $null
+        desiredDcFan = $null
+        desiredAcFanCpu = $null
+        desiredAcFanGpu = $null
+        desiredDcFanCpu = $null
+        desiredDcFanGpu = $null
+        powerContext = $null
+    }
+    $acMode = Read-GamingPreference 'mode' 'ac'
+    $dcMode = Read-GamingPreference 'mode' 'dc'
+    $acFan = Read-GamingPreference 'fan' 'ac'
+    $dcFan = Read-GamingPreference 'fan' 'dc'
+    $desired.desiredAcMode = $acMode
+    $desired.desiredDcMode = $dcMode
+    foreach ($fanEntry in @(
+        @{ Fan = $acFan; Kind = 'auto'; CpuKey = 'desiredAcFanCpu'; GpuKey = 'desiredAcFanGpu' },
+        @{ Fan = $dcFan; Kind = 'auto'; CpuKey = 'desiredDcFanCpu'; GpuKey = 'desiredDcFanGpu' })) {
+        if ($null -eq $fanEntry.Fan) { continue }
+        $fanCustomMatch = [regex]::Match($fanEntry.Fan, '^custom:(\d+):(\d+)$')
+        if ($fanCustomMatch.Success) {
+            $desired[$fanEntry.Kind] = 'custom'
+            $desired[$fanEntry.CpuKey] = [int]$fanCustomMatch.Groups[1].Value
+            $desired[$fanEntry.GpuKey] = [int]$fanCustomMatch.Groups[2].Value
+        } else {
+            $desired[$fanEntry.Kind] = $fanEntry.Fan
+        }
+    }
+    $desired.powerContext = Get-GamingPowerContext
+    return $desired
+}
+
+function Invoke-GamingOperationModeVerified([string]$ModeName) {
+    # Caller holds the firmware lock. Throws with the actual firmware
+    # state in the message when read-back does not match.
+    $modeByte = $null
+    switch ($ModeName) {
+        'quiet' { $modeByte = 0 }
+        'default' { $modeByte = 1 }
+        'extreme' { $modeByte = 4 }
+    }
+    $payload = ([uint64]$modeByte -shl 8) -bor [uint64]0x0B
+    $null = Invoke-AcerGamingSet -MethodName 'SetGamingMiscSetting' -Payload $payload
+    Start-Sleep -Milliseconds 700
+    $actual = Get-GamingOperationMode
+    if ($actual -ne $ModeName) {
+        $seen = if ($null -eq $actual) { 'unknown' } else { $actual }
+        throw ('operation mode write to {0} did not verify on read-back (now: {1}); the firmware rejected or ignored the change' -f $ModeName, $seen)
+    }
+}
+
+function Invoke-GamingFanBehaviorVerified([string]$TargetWord) {
+    # Caller holds the firmware lock. $TargetWord is 'auto' or 'turbo'.
+    $targetMode = 1
+    if ($TargetWord -eq 'turbo') { $targetMode = 2 }
+    $payload = ([uint64]9) -bor ([uint64]$targetMode -shl 16) -bor ([uint64]$targetMode -shl 22)
+    $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanBehavior' -Payload $payload
+    Start-Sleep -Milliseconds 700
+    $actual = Get-GamingFanModes
+    if ($null -eq $actual -or $actual.cpu -ne $TargetWord -or $actual.gpu -ne $TargetWord) {
+        $seen = 'unknown'
+        if ($null -ne $actual) { $seen = ('cpu={0}, gpu={1}' -f $actual.cpu, $actual.gpu) }
+        throw ('fan behavior write to {0} did not verify on read-back (now: {1})' -f $TargetWord, $seen)
+    }
+}
+
+function Invoke-GamingFanCustomVerified([int]$CpuPercent, [int]$GpuPercent) {
+    # Caller holds the firmware lock. Behavior first, then the two speeds,
+    # then one combined read-back. On any failure the firmware is left
+    # exactly as it stands and the error reports what was verified: no
+    # silent rollback is attempted.
+    $behaviorPayload = ([uint64]9) -bor ([uint64]3 -shl 16) -bor ([uint64]3 -shl 22)
+    $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanBehavior' -Payload $behaviorPayload
+    try {
+        $cpuPayload = ([uint64]$CpuPercent -shl 8) -bor [uint64]1
+        $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanSpeed' -Payload $cpuPayload
+        $gpuPayload = ([uint64]$GpuPercent -shl 8) -bor [uint64]4
+        $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanSpeed' -Payload $gpuPayload
+    } catch {
+        throw ('custom fan speeds were only partially applied ({0}); fan behavior is now custom, speeds are unverified. No rollback was attempted.' -f $_.Exception.Message)
+    }
+    Start-Sleep -Milliseconds 700
+    $actualModes = Get-GamingFanModes
+    $actualCpu = Get-GamingPackedValue 'GetGamingFanSpeed' 1
+    $actualGpu = Get-GamingPackedValue 'GetGamingFanSpeed' 4
+    $problems = @()
+    if ($null -eq $actualModes -or $actualModes.cpu -ne 'custom' -or $actualModes.gpu -ne 'custom') {
+        $problems += 'fan behavior is not custom/custom on read-back'
+    }
+    if ($actualCpu -ne $CpuPercent) { $problems += ('cpu fan percent reads back {0}, wanted {1}' -f $actualCpu, $CpuPercent) }
+    if ($actualGpu -ne $GpuPercent) { $problems += ('gpu fan percent reads back {0}, wanted {1}' -f $actualGpu, $GpuPercent) }
+    if ($problems.Count -gt 0) {
+        throw ('custom fan write did not verify ({0}); the firmware was left as-is, no rollback was attempted.' -f ($problems -join '; '))
+    }
+}
+
+function Invoke-GamingApplyCurrentContext {
+    # Applies the saved mode+fan preference for the power context that is
+    # active right now. Shared by -Action gamingapply (the BattCtlPower
+    # poll) and the restore path. Returns @{ code; message } and never
+    # throws. Idempotent: a preference the firmware already matches is a
+    # no-op, so the 1-minute poll writes rarely. No powerOnline -> no-op
+    # (never guesses); no saved preference -> no-op; gaming instance
+    # absent -> no-op 0 (a machine without the interface must not error
+    # the task). The AC/40% guard does NOT apply here: the DC preference
+    # exists to be applied unplugged. Every write is read-back verified;
+    # a verify failure is code 1 with the actual firmware state and no
+    # rollback.
+    $context = Get-GamingPowerContext
+    $contextWord = 'unknown'
+    if ($null -ne $context) { $contextWord = $context }
+    if ($null -eq $context) {
+        return @{ code = 0; message = 'gamingapply: power state unknown; nothing applied.' }
+    }
+    $desiredMode = Read-GamingPreference 'mode' $context
+    $desiredFan = Read-GamingPreference 'fan' $context
+    if ($null -eq $desiredMode -and $null -eq $desiredFan) {
+        return @{ code = 0; message = ('gamingapply: no saved gaming preference for context {0}; nothing applied.' -f $context) }
+    }
+    if ($null -eq (Get-AcerGamingInstance)) {
+        return @{ code = 0; message = 'gamingapply: AcerGamingFunction instance not found; nothing applied.' }
+    }
+    try {
+        $changed = $null
+        Invoke-FirmwareLocked {
+            $changed = @()
+            if ($null -ne $desiredMode) {
+                $actualMode = Get-GamingOperationMode
+                if ($actualMode -ne $desiredMode) {
+                    Invoke-GamingOperationModeVerified $desiredMode
+                    $changed += ('mode=' + $desiredMode)
+                }
+            }
+            if ($null -ne $desiredFan) {
+                $fanCustomApply = [regex]::Match($desiredFan, '^custom:(\d+):(\d+)$')
+                if ($desiredFan -eq 'auto' -or $desiredFan -eq 'max') {
+                    $wantedWord = 'auto'
+                    if ($desiredFan -eq 'max') { $wantedWord = 'turbo' }
+                    $actualFanModes = Get-GamingFanModes
+                    if ($null -eq $actualFanModes -or $actualFanModes.cpu -ne $wantedWord -or $actualFanModes.gpu -ne $wantedWord) {
+                        Invoke-GamingFanBehaviorVerified $wantedWord
+                        $changed += ('fan=' + $desiredFan)
+                    }
+                } elseif ($fanCustomApply.Success) {
+                    $desiredCpu = [int]$fanCustomApply.Groups[1].Value
+                    $desiredGpu = [int]$fanCustomApply.Groups[2].Value
+                    $actualFanModes = Get-GamingFanModes
+                    $actualCpuPct = Get-GamingPackedValue 'GetGamingFanSpeed' 1
+                    $actualGpuPct = Get-GamingPackedValue 'GetGamingFanSpeed' 4
+                    $customMatches = ($null -ne $actualFanModes -and $actualFanModes.cpu -eq 'custom' -and
+                        $actualFanModes.gpu -eq 'custom' -and $actualCpuPct -eq $desiredCpu -and $actualGpuPct -eq $desiredGpu)
+                    if (-not $customMatches) {
+                        Invoke-GamingFanCustomVerified $desiredCpu $desiredGpu
+                        $changed += ('fan=custom:{0}:{1}' -f $desiredCpu, $desiredGpu)
+                    }
+                }
+            }
+        }
+        if ($changed.Count -gt 0) {
+            return @{ code = 0; message = ('gamingapply: applied saved {0} preference ({1}).' -f $context, ($changed -join ', ')) }
+        }
+        return @{ code = 0; message = ('gamingapply: firmware already matches the saved {0} gaming preference; nothing applied.' -f $context) }
+    } catch {
+        return @{ code = 1; message = ('gamingapply failed for context {0}: {1}' -f $contextWord, $_.Exception.Message) }
+    }
 }
 
 function Read-Limit {
@@ -483,6 +721,15 @@ function Get-GamingState {
         cpuFanPercent = $null
         gpuFanPercent = $null
         coolBoost = $null
+        desiredAcMode = $null
+        desiredDcMode = $null
+        desiredAcFan = $null
+        desiredDcFan = $null
+        desiredAcFanCpu = $null
+        desiredAcFanGpu = $null
+        desiredDcFanCpu = $null
+        desiredDcFanGpu = $null
+        powerContext = $null
         error = $null
     }
     try {
@@ -541,6 +788,11 @@ function Get-GamingState {
     } catch {
         $state.error = $_.Exception.Message
     }
+    # Saved per-context preferences + active context (schema 6). Read from
+    # the preference files and BatteryStatus only, so they populate even
+    # when the gaming instance itself is absent above.
+    $desiredSnapshot = Get-GamingDesiredSnapshot
+    foreach ($desiredKey in $desiredSnapshot.Keys) { $state[$desiredKey] = $desiredSnapshot[$desiredKey] }
     return $state
 }
 
@@ -565,6 +817,15 @@ function Get-GamingSnapshotObject {
             cpuFanPercent = $null
             gpuFanPercent = $null
             coolBoost = $null
+            desiredAcMode = $null
+            desiredDcMode = $null
+            desiredAcFan = $null
+            desiredDcFan = $null
+            desiredAcFanCpu = $null
+            desiredAcFanGpu = $null
+            desiredDcFanCpu = $null
+            desiredDcFanGpu = $null
+            powerContext = $null
             error = $_.Exception.Message
         }
     }
@@ -577,6 +838,9 @@ function Test-GamingPowerGuard {
     # An unreadable percent does not refuse on its own (only a readable
     # percent below 40 does); an unreadable powerOnline always refuses,
     # because "unknown" must never read as "on AC".
+    # This guard applies only to manual writes to the ACTIVE context
+    # (Invoke-GamingCommand). Saving a preference for the inactive context
+    # and the automatic gamingapply path never consult it.
     $telemetry = Get-BatteryTelemetry
     if ($telemetry.powerOnline -ne $true) {
         return 'REFUSED: gaming changes need AC power connected (the charger appears unplugged or its state is unknown). Plug in the charger and retry.'
@@ -618,7 +882,17 @@ function Invoke-GamingCommand([string]$cmd) {
     # gaming:* never touches BatteryControl, so this dispatches before the
     # BatteryControl lookup (with gpu:*). Every write is followed by a
     # read-back verification under the firmware lock; a mismatch is exit 1
-    # with the actual firmware state in the message, never a claimed success.
+    # with the actual firmware state in the message, never a claimed
+    # success.
+    #
+    # Two addressing forms, same behavior:
+    #   context-less (gaming:mode:quiet, gaming:fan:auto, ...) targets the
+    #     ACTIVE context: apply now under the AC/40% guard, then save as
+    #     the active context's preference once write+verify succeeded.
+    #   explicit context (gaming:mode:ac:quiet, gaming:fan:dc:custom:..)
+    #     targets that context: when it is the active one, the same
+    #     guarded apply + save-on-verify; otherwise save only (exit 0,
+    #     nothing applied, the power guard never consulted).
     $isWrite = ($cmd -like 'gaming:mode:*' -or $cmd -like 'gaming:fan:*')
 
     if ($cmd -eq 'gaming:status') {
@@ -635,152 +909,143 @@ function Invoke-GamingCommand([string]$cmd) {
             if ($directMode) { Direct-Exit 2 $missing }
             Say ('ERROR: ' + $missing); Emit $nonce 2
         }
+        $fanLine = 'none'
+        if ($null -ne $state.desiredAcFan) {
+            $fanLine = $state.desiredAcFan
+        }
+        if ($null -ne $state.desiredDcFan) {
+            if ($fanLine -eq 'none') { $fanLine = $state.desiredDcFan } else { $fanLine = $fanLine + ', ' + $state.desiredDcFan }
+        }
         $line = ('Gaming: powerMode={0}, batteryBoost={1}, cpuTempC={2}, gpuTempC={3}, ' +
             'systemTempC={4}, cpuFanRpm={5}, gpuFanRpm={6}, cpuFanMode={7}, gpuFanMode={8}, ' +
-            'cpuFanPercent={9}, gpuFanPercent={10}, coolBoost={11}.') -f `
+            'cpuFanPercent={9}, gpuFanPercent={10}, coolBoost={11}, powerContext={12}, ' +
+            'desiredAcMode={13}, desiredDcMode={14}, desiredFans={15}.') -f `
             $state.powerMode, $state.batteryBoost, $state.cpuTempC, $state.gpuTempC,
             $state.systemTempC, $state.cpuFanRpm, $state.gpuFanRpm, $state.cpuFanMode,
-            $state.gpuFanMode, $state.cpuFanPercent, $state.gpuFanPercent, $state.coolBoost
+            $state.gpuFanMode, $state.cpuFanPercent, $state.gpuFanPercent, $state.coolBoost,
+            $state.powerContext, $state.desiredAcMode, $state.desiredDcMode, $fanLine
         if ($directMode) { Direct-Exit 0 $line }
         Say $line
         Emit $nonce 0
     }
 
     if ($isWrite) {
-        # Present check first: an absent interface is exit 2, not a guard
-        # refusal or a write failure.
-        if ($null -eq (Get-AcerGamingInstance)) {
-            $missing = 'AcerGamingFunction instance not found; this firmware exposes no gaming interface.'
-            if ($directMode) { Direct-Exit 2 $missing }
-            Say ('ERROR: ' + $missing); Emit $nonce 2
-        }
-        $refusal = Test-GamingPowerGuard
-        if ($null -ne $refusal) {
-            if ($directMode) { Direct-Exit 5 $refusal }
-            Say $refusal
-            Emit $nonce 5
-        }
-    }
-
-    if ($cmd -like 'gaming:mode:*') {
-        $modeName = $cmd.Substring('gaming:mode:'.Length)
-        $modeByte = $null
-        switch ($modeName) {
-            'quiet' { $modeByte = 0 }
-            'default' { $modeByte = 1 }
-            'extreme' { $modeByte = 4 }
-            default { $modeByte = $null }
-        }
-        if ($null -eq $modeByte) {
-            $bad = "unknown gaming mode: $cmd (expected quiet, default or extreme)."
-            if ($directMode) { Direct-Exit 4 $bad }
-            Say ('ERROR: ' + $bad); Emit $nonce 4
-        }
-        try {
-            Invoke-FirmwareLocked {
-                $payload = ([uint64]$modeByte -shl 8) -bor [uint64]0x0B
-                $null = Invoke-AcerGamingSet -MethodName 'SetGamingMiscSetting' -Payload $payload
-                Start-Sleep -Milliseconds 700
-                $actual = Get-GamingOperationMode
-                if ($actual -ne $modeName) {
-                    $seen = if ($null -eq $actual) { 'unknown' } else { $actual }
-                    throw ('operation mode write to {0} did not verify on read-back (now: {1}); the firmware rejected or ignored the change' -f $modeName, $seen)
-                }
-                $done = ('Gaming operation mode set and verified: {0}.' -f $modeName)
-                if ($directMode) { Direct-Exit 0 $done }
-                Say $done
-                Emit $nonce 0
-            }
-        } catch {
-            if ($directMode) { Direct-Exit 1 ('ERROR: ' + $_.Exception.Message) }
-            Say ('ERROR: ' + $_.Exception.Message); Emit $nonce 1
-        }
-    }
-
-    if ($cmd -eq 'gaming:fan:auto' -or $cmd -eq 'gaming:fan:max') {
-        $targetMode = 1
-        $targetWord = 'auto'
-        if ($cmd -eq 'gaming:fan:max') { $targetMode = 2; $targetWord = 'turbo' }
-        try {
-            Invoke-FirmwareLocked {
-                $payload = ([uint64]9) -bor ([uint64]$targetMode -shl 16) -bor ([uint64]$targetMode -shl 22)
-                $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanBehavior' -Payload $payload
-                Start-Sleep -Milliseconds 700
-                $actual = Get-GamingFanModes
-                if ($null -eq $actual -or $actual.cpu -ne $targetWord -or $actual.gpu -ne $targetWord) {
-                    $seen = 'unknown'
-                    if ($null -ne $actual) { $seen = ('cpu={0}, gpu={1}' -f $actual.cpu, $actual.gpu) }
-                    throw ('fan behavior write to {0} did not verify on read-back (now: {1})' -f $targetWord, $seen)
-                }
-                $done = ('Gaming fans set to {0} for both fans and verified.' -f $(if ($targetWord -eq 'turbo') { 'turbo (max)' } else { $targetWord }))
-                if ($directMode) { Direct-Exit 0 $done }
-                Say $done
-                Emit $nonce 0
-            }
-        } catch {
-            if ($directMode) { Direct-Exit 1 ('ERROR: ' + $_.Exception.Message) }
-            Say ('ERROR: ' + $_.Exception.Message); Emit $nonce 1
-        }
-    }
-
-    if ($cmd -like 'gaming:fan:custom:*') {
-        $customMatch = [regex]::Match($cmd, '^gaming:fan:custom:(\d+):(\d+)$')
-        if (-not $customMatch.Success) {
-            $bad = "bad gaming fan command: $cmd (expected gaming:fan:custom:<cpuPercent>:<gpuPercent>)."
-            if ($directMode) { Direct-Exit 4 $bad }
-            Say ('ERROR: ' + $bad); Emit $nonce 4
-        }
+        # Parse and validate the target first: a malformed command is exit 4
+        # before the instance check, the guard, any write or any save.
+        $targetContext = $null
+        $targetKind = $null
+        $targetValue = $null
         $cpuPercent = $null
         $gpuPercent = $null
-        try {
-            $cpuPercent = [int]$customMatch.Groups[1].Value
-            $gpuPercent = [int]$customMatch.Groups[2].Value
-        } catch { $cpuPercent = $null; $gpuPercent = $null }
-        if ($null -eq $cpuPercent -or $null -eq $gpuPercent -or
-            $cpuPercent -lt 20 -or $cpuPercent -gt 100 -or $gpuPercent -lt 20 -or $gpuPercent -gt 100) {
-            $bad = ('fan percent out of range (20..100): cpu={0}, gpu={1}.' -f $customMatch.Groups[1].Value, $customMatch.Groups[2].Value)
-            if ($directMode) { Direct-Exit 4 $bad }
-            Say ('ERROR: ' + $bad); Emit $nonce 4
-        }
-        try {
-            Invoke-FirmwareLocked {
-                # Behavior first (custom for both fans), then the two speeds,
-                # then one combined read-back. On any failure the firmware is
-                # left exactly as it stands and the error reports what was
-                # verified: no silent rollback is attempted, except in the
-                # success message's note when behavior alone was applied.
-                $behaviorPayload = ([uint64]9) -bor ([uint64]3 -shl 16) -bor ([uint64]3 -shl 22)
-                $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanBehavior' -Payload $behaviorPayload
-                try {
-                    $cpuPayload = ([uint64]$cpuPercent -shl 8) -bor [uint64]1
-                    $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanSpeed' -Payload $cpuPayload
-                    $gpuPayload = ([uint64]$gpuPercent -shl 8) -bor [uint64]4
-                    $null = Invoke-AcerGamingSet -MethodName 'SetGamingFanSpeed' -Payload $gpuPayload
-                } catch {
-                    throw ('custom fan speeds were only partially applied ({0}); fan behavior is now custom, speeds are unverified. No rollback was attempted.' -f $_.Exception.Message)
-                }
-                Start-Sleep -Milliseconds 700
-                $actualModes = Get-GamingFanModes
-                $actualCpu = Get-GamingPackedValue 'GetGamingFanSpeed' 1
-                $actualGpu = Get-GamingPackedValue 'GetGamingFanSpeed' 4
-                $problems = @()
-                if ($null -eq $actualModes -or $actualModes.cpu -ne 'custom' -or $actualModes.gpu -ne 'custom') {
-                    $problems += 'fan behavior is not custom/custom on read-back'
-                }
-                if ($actualCpu -ne $cpuPercent) { $problems += ('cpu fan percent reads back {0}, wanted {1}' -f $actualCpu, $cpuPercent) }
-                if ($actualGpu -ne $gpuPercent) { $problems += ('gpu fan percent reads back {0}, wanted {1}' -f $actualGpu, $gpuPercent) }
-                if ($problems.Count -gt 0) {
-                    throw ('custom fan write did not verify ({0}); the firmware was left as-is, no rollback was attempted.' -f ($problems -join '; '))
-                }
-                $done = ('Gaming fans custom set and verified: cpu {0}%, gpu {1}%.' -f $cpuPercent, $gpuPercent)
-                if ($directMode) { Direct-Exit 0 $done }
-                Say $done
-                Emit $nonce 0
+        $badRequest = $null
+        if ($cmd -like 'gaming:mode:*') {
+            $targetKind = 'mode'
+            $modeRest = $cmd.Substring('gaming:mode:'.Length)
+            if ($modeRest -match '^(ac|dc):(quiet|default|extreme)$') {
+                $targetContext = $Matches[1]
+                $targetValue = $Matches[2]
+            } elseif ($modeRest -in @('quiet', 'default', 'extreme')) {
+                $targetValue = $modeRest
+            } else {
+                $badRequest = "unknown gaming mode: $cmd (expected quiet, default or extreme, optionally prefixed ac: or dc:)."
             }
-        } catch {
-            if ($directMode) { Direct-Exit 1 ('ERROR: ' + $_.Exception.Message) }
-            Say ('ERROR: ' + $_.Exception.Message); Emit $nonce 1
+        } elseif ($cmd -like 'gaming:fan:*') {
+            $targetKind = 'fan'
+            $fanRest = $cmd.Substring('gaming:fan:'.Length)
+            if ($fanRest -match '^(ac|dc):(auto|max)$') {
+                $targetContext = $Matches[1]
+                $targetValue = $Matches[2]
+            } elseif ($fanRest -in @('auto', 'max')) {
+                $targetValue = $fanRest
+            } elseif ($fanRest -match '^(ac|dc):custom:(\d+):(\d+)$') {
+                $targetContext = $Matches[1]
+                $cpuPercent = [int]$Matches[2]
+                $gpuPercent = [int]$Matches[3]
+                $targetValue = ('custom:{0}:{1}' -f $cpuPercent, $gpuPercent)
+            } elseif ($fanRest -match '^custom:(\d+):(\d+)$') {
+                $cpuPercent = [int]$Matches[1]
+                $gpuPercent = [int]$Matches[2]
+                $targetValue = ('custom:{0}:{1}' -f $cpuPercent, $gpuPercent)
+            } else {
+                $badRequest = "bad gaming fan command: $cmd (expected auto, max or custom:<cpuPercent>:<gpuPercent>, optionally prefixed ac: or dc:)."
+            }
+            if ($null -eq $badRequest -and $targetKind -eq 'fan' -and $null -ne $cpuPercent -and
+                ($cpuPercent -lt 20 -or $cpuPercent -gt 100 -or $gpuPercent -lt 20 -or $gpuPercent -gt 100)) {
+                $badRequest = ('fan percent out of range (20..100): cpu={0}, gpu={1}.' -f $cpuPercent, $gpuPercent)
+            }
         }
+        if ($null -ne $badRequest) {
+            if ($directMode) { Direct-Exit 4 $badRequest }
+            Say ('ERROR: ' + $badRequest); Emit $nonce 4
+        }
+
+        # The context this command targets. A context-less command targets
+        # the active context, which is computed only now (after validation).
+        $applyNow = $false
+        if ($null -ne $targetContext) {
+            $activeContext = Get-GamingPowerContext
+            $applyNow = ($activeContext -eq $targetContext)
+        } else {
+            $targetContext = Get-GamingPowerContext
+            $applyNow = $true
+        }
+
+        if ($applyNow) {
+            # Present check first: an absent interface is exit 2, not a
+            # guard refusal or a write failure. Then the power guard.
+            if ($null -eq (Get-AcerGamingInstance)) {
+                $missing = 'AcerGamingFunction instance not found; this firmware exposes no gaming interface.'
+                if ($directMode) { Direct-Exit 2 $missing }
+                Say ('ERROR: ' + $missing); Emit $nonce 2
+            }
+            $refusal = Test-GamingPowerGuard
+            if ($null -ne $refusal) {
+                if ($directMode) { Direct-Exit 5 $refusal }
+                Say $refusal
+                Emit $nonce 5
+            }
+            try {
+                Invoke-FirmwareLocked {
+                    if ($targetKind -eq 'mode') {
+                        Invoke-GamingOperationModeVerified $targetValue
+                        $done = ('Gaming operation mode set and verified: {0} (saved as the {1} preference).' -f $targetValue, $targetContext)
+                    } elseif ($targetValue -eq 'auto' -or $targetValue -eq 'max') {
+                        $targetWord = 'auto'
+                        if ($targetValue -eq 'max') { $targetWord = 'turbo' }
+                        Invoke-GamingFanBehaviorVerified $targetWord
+                        $done = ('Gaming fans set to {0} for both fans and verified (saved as the {1} fan preference).' -f $(if ($targetWord -eq 'turbo') { 'turbo (max)' } else { $targetWord }), $targetContext)
+                    } else {
+                        Invoke-GamingFanCustomVerified $cpuPercent $gpuPercent
+                        $done = ('Gaming fans custom set and verified: cpu {0}%, gpu {1}% (saved as the {2} fan preference).' -f $cpuPercent, $gpuPercent, $targetContext)
+                    }
+                    # Save only after write+verify succeeded.
+                    Save-GamingPreference $targetKind $targetContext $targetValue
+                    if ($directMode) { Direct-Exit 0 $done }
+                    Say $done
+                    Emit $nonce 0
+                }
+            } catch {
+                if ($directMode) { Direct-Exit 1 ('ERROR: ' + $_.Exception.Message) }
+                Say ('ERROR: ' + $_.Exception.Message); Emit $nonce 1
+            }
+        }
+
+        # Inactive explicit context: save the preference only. No write, no
+        # instance check and no power guard - this is the whole point of
+        # the DC/AC split.
+        Save-GamingPreference $targetKind $targetContext $targetValue
+        $contextWord = 'battery'
+        if ($targetContext -eq 'ac') { $contextWord = 'charger (AC)' }
+        if ($targetKind -eq 'mode') {
+            $savedOnly = ('Gaming mode {0} saved for when on {1}; not applied now.' -f $targetValue, $contextWord)
+        } elseif ($targetValue -eq 'max') {
+            $savedOnly = ('Gaming fans max saved for when on {0}; not applied now.' -f $contextWord)
+        } else {
+            $savedOnly = ('Gaming fan {0} saved for when on {1}; not applied now.' -f $targetValue, $contextWord)
+        }
+        if ($directMode) { Direct-Exit 0 $savedOnly }
+        Say $savedOnly
+        Emit $nonce 0
     }
 
     # Unreachable with the current whitelist. Terminate rather than fall
@@ -1074,7 +1339,7 @@ function Get-SnapshotJson([Nullable[bool]]$supported) {
 
     $battery = Get-BatteryTelemetry
     $snapshot = [ordered]@{
-        schema = 5
+        schema = 6
         limitOn = $limitOn
         desired = $desiredValue
         supported = $supportedValue
@@ -1642,11 +1907,17 @@ if ($directMode) {
         ($command -notmatch '^task:(enable|disable):[A-Za-z0-9_-]+$' -and
          $command -notmatch '^service:(auto|manual):[A-Za-z0-9_-]+$' -and
          $command -notmatch '^gaming:fan:custom:\d+:\d+$' -and
+         $command -notmatch '^gaming:fan:(ac|dc):custom:\d+:\d+$' -and
          @('status', 'on', 'off', 'toggle', 'snapshot',
            'calibration:on', 'calibration:off', 'calibration:status',
            'gpu:status', 'gpu:on', 'gpu:off',
            'gaming:status', 'gaming:mode:quiet', 'gaming:mode:default',
-           'gaming:mode:extreme', 'gaming:fan:auto', 'gaming:fan:max') -notcontains $command)) {
+           'gaming:mode:extreme', 'gaming:fan:auto', 'gaming:fan:max',
+           'gaming:mode:ac:quiet', 'gaming:mode:ac:default',
+           'gaming:mode:ac:extreme', 'gaming:mode:dc:quiet',
+           'gaming:mode:dc:default', 'gaming:mode:dc:extreme',
+           'gaming:fan:ac:auto', 'gaming:fan:ac:max',
+           'gaming:fan:dc:auto', 'gaming:fan:dc:max') -notcontains $command)) {
         Say 'ERROR: malformed request.'
         Emit $nonce 4
     }
@@ -1656,10 +1927,17 @@ if ($directMode -and $command -eq 'restore') {
     $desiredText = $null
     try { $desiredText = [IO.File]::ReadAllText($DesiredPath) } catch { $desiredText = $null }
     if ($null -eq $desiredText -or $desiredText.Trim() -notmatch '^[01]$') {
-        Direct-Exit 0 'no saved desired state; nothing to do'
+        # No saved charge-limit state: skip the restore below, but still
+        # apply the active context's gaming preference (second restore
+        # block). Its exit code governs only in this case.
+        $restoreRequested = $false
+        $desired = $null
+    } else {
+        $restoreRequested = $true
+        $desired = [int]$desiredText.Trim()
     }
-    $desired = [int]$desiredText.Trim()
 } else {
+    $restoreRequested = $false
     $desired = $null
 }
 
@@ -1670,6 +1948,15 @@ if ($directMode -and $command -eq 'sample') {
     try { Add-HistorySample; exit 0 } catch {
         Direct-Exit 1 ('history sample failed: ' + $_.Exception.Message)
     }
+}
+
+# Gaming power-context apply. Direct mode only (the BattCtlPower task's
+# 1-minute poll, and the restore path below): dispatched before the
+# BatteryControl lookup like sample, touches no mailbox, and never errors
+# on machines without the gaming interface.
+if ($directMode -and $command -eq 'gamingapply') {
+    $gamingApply = Invoke-GamingApplyCurrentContext
+    Direct-Exit $gamingApply.code $gamingApply.message
 }
 
 # Management dispatch. Must sit before the BatteryControl lookup, just as the
@@ -1720,46 +2007,90 @@ if ($command -eq 'snapshot') {
     Write-SnapshotResult $snapshotJson $snapshotCode
 }
 
-if ($directMode -and $command -eq 'restore') {
-    # The whole read-compare-write-verify cycle holds the firmware lock; the
-    # 700 ms read-back sleep stays inside it. Direct-Exit unwinds through
-    # Invoke-FirmwareLocked's finally, so the mutex is released on every exit.
-    # A normal throw (e.g. the bounded mutex wait timing out) becomes exit 1.
+if ($directMode -and $command -eq 'restore' -and $restoreRequested) {
+    # Charge-limit restore first (unchanged semantics and exit code), then
+    # the gaming preference for the active context. The whole
+    # read-compare-write-verify cycle holds the firmware lock; the 700 ms
+    # read-back sleep stays inside it. A normal throw (e.g. the bounded
+    # mutex wait timing out) is the exit-1 path. The outcome is captured in
+    # $script: variables instead of exiting in place so the gaming apply
+    # below can run afterwards: a gaming failure is logged but never
+    # changes the charge-limit restore exit code.
+    $script:restoreOutcomeCode = 1
+    $script:restoreOutcomeMessage = 'restore did not run'
     try {
         Invoke-FirmwareLocked {
         $restoreControl = Read-Control
         if ($null -eq $restoreControl) {
-            Direct-Exit 1 'could not read control state for restore'
+            $script:restoreOutcomeCode = 1
+            $script:restoreOutcomeMessage = 'could not read control state for restore'
+            return
         }
         if ($restoreControl.CalibrationOn) {
             # The running cycle writes the limit itself when it finishes;
             # restoring over it mid-cycle would fight the firmware.
-            Direct-Exit 0 'skipped: battery calibration is on'
+            $script:restoreOutcomeCode = 0
+            $script:restoreOutcomeMessage = 'skipped: battery calibration is on'
+            return
         }
         $actual = 0
         if ($restoreControl.HealthOn) { $actual = 1 }
         if ($actual -eq $desired) {
-            Direct-Exit 0 'already at desired state'
+            $script:restoreOutcomeCode = 0
+            $script:restoreOutcomeMessage = 'already at desired state'
+            return
         }
         $writeOk = $false
         try { $writeOk = Write-Limit $desired } catch { $writeOk = $false }
         if (-not $writeOk) {
-            Direct-Exit 1 ('restore write failed for ' + (Describe $desired))
+            $script:restoreOutcomeCode = 1
+            $script:restoreOutcomeMessage = ('restore write failed for ' + (Describe $desired))
+            return
         }
         Start-Sleep -Milliseconds 700
         $readBack = $null
         try { $readBack = Read-Limit } catch { $readBack = $null }
         if ($null -eq $readBack) {
-            Direct-Exit 1 'restore wrote value but read-back failed'
+            $script:restoreOutcomeCode = 1
+            $script:restoreOutcomeMessage = 'restore wrote value but read-back failed'
+            return
         }
         if ($readBack -ne $desired) {
-            Direct-Exit 1 ('restore mismatch: wanted ' + (Describe $desired) + ', got ' + (Describe $readBack))
+            $script:restoreOutcomeCode = 1
+            $script:restoreOutcomeMessage = ('restore mismatch: wanted ' + (Describe $desired) + ', got ' + (Describe $readBack))
+            return
         }
-        Direct-Exit 0 ('restored desired state: ' + (Describe $readBack))
+        $script:restoreOutcomeCode = 0
+        $script:restoreOutcomeMessage = ('restored desired state: ' + (Describe $readBack))
     }
     } catch {
-        Direct-Exit 1 ('restore failed: ' + $_.Exception.Message)
+        $script:restoreOutcomeCode = 1
+        $script:restoreOutcomeMessage = ('restore failed: ' + $_.Exception.Message)
     }
+
+    # Gaming: apply the saved preference for the context that is active now
+    # (no AC/40% guard - the DC preference exists to be applied unplugged).
+    # Absent gaming hardware and no-preference are exit-0 no-ops inside
+    # Invoke-GamingApplyCurrentContext. The result is logged and, on
+    # failure, appended to the restore message, but the exit code stays the
+    # charge-limit restore's: the resume task must not report failure for
+    # gaming alone.
+    $gamingApply = Invoke-GamingApplyCurrentContext
+    Log-Direct ('restore gamingapply: ' + $gamingApply.message + ' (exit ' + $gamingApply.code + ')')
+    $restoreMessage = $script:restoreOutcomeMessage
+    if ($gamingApply.code -ne 0) {
+        $restoreMessage += '; gaming: ' + $gamingApply.message
+    }
+    Direct-Exit $script:restoreOutcomeCode $restoreMessage
+}
+
+if ($directMode -and $command -eq 'restore' -and -not $restoreRequested) {
+    # No saved charge-limit desired state (nothing to restore above): the
+    # gaming preference for the active context still applies, and its exit
+    # code governs - a no-op success when nothing is saved or the gaming
+    # interface is absent.
+    $gamingApply = Invoke-GamingApplyCurrentContext
+    Direct-Exit $gamingApply.code $gamingApply.message
 }
 
 # GPU dispatch. Must sit before Read-Limit below: $bc is $null on this path and a
