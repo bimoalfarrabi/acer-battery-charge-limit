@@ -607,6 +607,11 @@ Top-level `disks` array, may be 0-length. Each entry:
   serial: string|null (masked ****+last4, privacy),
   sizeGb: double|null,
   status: "good"|"warning"|"bad"|"unknown",
+  health: "good"|"warning"|"bad"|"unknown" (alias),
+  healthPercent: int|null,   // good=100, warning=70, bad=20, unknown=null
+  totalBytes: int64|null,    // sum Size of logical partitions on this disk
+  freeBytes: int64|null,     // sum FreeSpace of those partitions
+  usagePercent: int|null,    // Round((total-free)/total*100), null when raw/unmapped
   temperatureC: int|null,
   powerOnHours: int|null,
   interfaceType: string|null,  // e.g. IDE, SCSI, USB
@@ -616,6 +621,9 @@ Top-level `disks` array, may be 0-length. Each entry:
 ```
 
 Unknown = null, never 0/"".
+- **healthPercent** mapping: `good=100`, `warning=70`, `bad=20`, `unknown=null`. Integer, used by the UI health bar.
+- **usagePercent** derived from logical partitions: for each physical disk (`Win32_DiskDrive.Index == N`), enumerate `Win32_DiskPartition WHERE DiskIndex=N`, then `Win32_LogicalDiskToPartition` associators to `LogicalDisk`; sum `Size` and `FreeSpace` across all mapped logical disks → `totalBytes`, `freeBytes`, `usagePercent = Round((total-free)/total*100)`. Raw/unpartitioned or unmapped disks → `null` for all three.
+- Schema 7 already carries the fields — added as compatible extension inside `disks[]` (no schema bump needed).
 
 ### Sources (Windows, SYSTEM worker)
 Order of fallback for health:
@@ -635,7 +643,7 @@ Order of fallback for health:
 Index heuristic: `PhysicalDriveN` ↔ `Win32_DiskDrive.Index==N` ↔ `FailurePredict*` array order ↔ `StorageReliabilityCounter` order. Not perfect for USB/RAID; those are out-of-scope for v1 and will surface as `unknown` or missing. Documented as best-effort.
 
 ### Commands
-- `disks:status` — SYSTEM worker only (mailbox+direct), human line per disk: `Model [****1234] 476.94GB good 42C POH:1234h`. Never throws — empty list → "No physical disks found."
+- `disks:status` — SYSTEM worker only (mailbox+direct), human line per disk: `Model [****1234] GOOD 42C 82% used`. Shows health + optional temp + usage percent (when mapped) + masked serial. Never throws — empty list → "No physical disks found."
 
 ### Error handling
 `Get-DisksSnapshot` never throws outward; per-drive try/catch → unknown entry. Empty physical drives → `disks=[]`. `Get-DisksStatusLine` never throws. Snapshot stays valid if SMART query fails.

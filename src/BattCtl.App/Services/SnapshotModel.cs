@@ -59,6 +59,18 @@ public sealed class DiskInfo
     [JsonPropertyName("sizeBytes")]
     public long? SizeBytes { get; set; }
 
+    [JsonPropertyName("healthPercent")]
+    public int? HealthPercent { get; set; }
+
+    [JsonPropertyName("totalBytes")]
+    public long? TotalBytes { get; set; }
+
+    [JsonPropertyName("freeBytes")]
+    public long? FreeBytes { get; set; }
+
+    [JsonPropertyName("usagePercent")]
+    public int? UsagePercent { get; set; }
+
     [JsonPropertyName("status")]
     public string? Status { get; set; }
 
@@ -85,6 +97,14 @@ public sealed class DiskInfo
 
     // Normalized view for the UI: status, masked serial, sizeGb derived.
     public string? EffectiveStatus => string.IsNullOrWhiteSpace(Status) ? Health : Status;
+    public int? EffectiveHealthPercent => HealthPercent ?? (EffectiveStatus switch
+    {
+        "good" => 100,
+        "warning" => 70,
+        "bad" => 20,
+        _ => (int?)null
+    });
+    public int? EffectiveUsagePercent => UsagePercent;
     public string? EffectiveSerial => SerialMasked ?? Serial;
     public double? EffectiveSizeGb
     {

@@ -139,6 +139,31 @@
                                             <TextBlock Text="{x:Bind Size}" Typography.NumeralAlignment="Tabular" TextWrapping="Wrap" />
                                         </StackPanel>
                                     </Grid>
+                                    <Grid ColumnSpacing="12" Visibility="{x:Bind HasHealth, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" MinWidth="68" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" MinWidth="40" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{x:Bind HealthLabel}" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                                        <ProgressBar Grid.Column="1" Maximum="100" VerticalAlignment="Center"
+                                                     AutomationProperties.Name="{x:Bind HealthLabel}" Value="{x:Bind HealthValue}"
+                                                     Loaded="DiskStatus_Loaded" ActualThemeChanged="DiskStatus_ThemeChanged" />
+                                        <TextBlock Grid.Column="2" Text="{x:Bind HealthPercentText}" TextAlignment="Right"
+                                                   Style="{ThemeResource CaptionTextBlockStyle}" Typography.NumeralAlignment="Tabular" />
+                                    </Grid>
+                                    <Grid ColumnSpacing="12" Visibility="{x:Bind HasUsage, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" MinWidth="68" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" MinWidth="40" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="Usage" Style="{StaticResource CaptionSecondaryTextBlockStyle}" />
+                                        <ProgressBar Grid.Column="1" Maximum="100" VerticalAlignment="Center"
+                                                     AutomationProperties.Name="Disk usage" Value="{x:Bind UsageValue}" />
+                                        <TextBlock Grid.Column="2" Text="{x:Bind UsagePercentText}" TextAlignment="Right"
+                                                   Style="{ThemeResource CaptionTextBlockStyle}" Typography.NumeralAlignment="Tabular" />
+                                    </Grid>
                                 </StackPanel>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>

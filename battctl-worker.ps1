@@ -1314,6 +1314,8 @@ function Get-DiskHealthState {
 function Get-DisksSnapshot {
     # Never throws: every WMI/storage call is guarded, returns @()
     # on failure so the worker + snapshot JSON stay well-formed.
+    # Schema 7: added healthPercent, totalBytes, freeBytes, usagePercent
+    # (compatible extension inside disks[] — no schema bump needed).
     $empty = @()
     try {
         $drivesRaw = $null
@@ -1421,6 +1423,74 @@ function Get-DisksSnapshot {
                 $health = 'unknown'
                 try { $health = Get-DiskHealthState -PredictFailure $predictStatus -Reason $reasonCode } catch { $null = $_; $health = 'unknown' }
 
+                $healthPercent = $null
+                try {
+                    switch ($health) {
+                        'good' { $healthPercent = 100; break }
+                        'warning' { $healthPercent = 70; break }
+                        'bad' { $healthPercent = 20; break }
+                        default { $healthPercent = $null; break }
+                    }
+                } catch { $null = $_; $healthPercent = $null }
+
+                $physIndex = $null
+                try { $physIndex = $dd.Index } catch { $null = $_; $physIndex = $null }
+                if ($null -eq $physIndex) { $physIndex = $idx }
+
+                $totalBytes = $null
+                $freeBytes = $null
+                $usagePercent = $null
+                try {
+                    $partitions = @()
+                    try {
+                        $q = "DiskIndex=$physIndex"
+                        $partitions = @(Get-WmiObject -Class Win32_DiskPartition -Filter $q -ErrorAction Stop)
+                    } catch { $null = $_; $partitions = @() }
+
+                    $sumSize = [int64]0
+                    $sumFree = [int64]0
+                    $foundAny = $false
+                    foreach ($part in $partitions) {
+                        try {
+                            $assoc = @()
+                            try {
+                                $partId = $null; try { $partId = $part.DeviceID } catch { $null = $_ }
+                                if ($null -ne $partId) {
+                                    $assocQ = "Associators of {Win32_DiskPartition.DeviceID=`"$partId`"} Where AssocClass=Win32_LogicalDiskToPartition"
+                                    $assoc = @(Get-WmiObject -Query $assocQ -ErrorAction Stop)
+                                }
+                            } catch { $null = $_; $assoc = @() }
+                            foreach ($ld in $assoc) {
+                                try {
+                                    $ldSize = $null; try { $ldSize = $ld.Size } catch { $null = $_ }
+                                    $ldFree = $null; try { $ldFree = $ld.FreeSpace } catch { $null = $_ }
+                                    if ($null -ne $ldSize) {
+                                        try {
+                                            $s = [int64]$ldSize
+                                            $sumSize += $s
+                                            $foundAny = $true
+                                            if ($null -ne $ldFree) {
+                                                try { $sumFree += [int64]$ldFree } catch { $null = $_ }
+                                            }
+                                        } catch { $null = $_ }
+                                    }
+                                } catch { $null = $_ }
+                            }
+                        } catch { $null = $_ }
+                    }
+                    if ($foundAny -and $sumSize -gt 0) {
+                        $totalBytes = $sumSize
+                        $freeBytes = $sumFree
+                        try {
+                            $used = $sumSize - $sumFree
+                            if ($used -lt 0) { $used = 0 }
+                            $usagePercent = [int][Math]::Round(($used / $sumSize) * 100)
+                            if ($usagePercent -lt 0) { $usagePercent = 0 }
+                            if ($usagePercent -gt 100) { $usagePercent = 100 }
+                        } catch { $null = $_; $usagePercent = $null }
+                    }
+                } catch { $null = $_; $totalBytes = $null; $freeBytes = $null; $usagePercent = $null }
+
                 $entry = [ordered]@{
                     index = $idx
                     model = $model
@@ -1431,6 +1501,10 @@ function Get-DisksSnapshot {
                     sizeGb = $null
                     status = $health
                     health = $health
+                    healthPercent = $healthPercent
+                    totalBytes = $totalBytes
+                    freeBytes = $freeBytes
+                    usagePercent = $usagePercent
                     temperatureC = $tempC
                     powerOnHours = $poh
                     interfaceType = $iface
@@ -1464,9 +1538,11 @@ function Get-DisksStatusLine {
             $hUp = $h.ToUpper()
             $t = ''
             if ($null -ne $d.temperatureC) { $t = (' {0}C' -f $d.temperatureC) }
+            $u = ''
+            try { if ($null -ne $d.usagePercent) { $u = (' {0}% used' -f $d.usagePercent) } } catch { $null = $_ }
             $s = ''
             if ($null -ne $d.serialMasked) { $s = (' {0}' -f $d.serialMasked) }
-            $parts += ('{0} {1}{2}{3}' -f $m, $hUp, $t, $s)
+            $parts += ('{0} {1}{2}{3}{4}' -f $m, $hUp, $t, $u, $s)
         } catch { $null = $_ }
     }
     if ($parts.Count -eq 0) { return 'Disks: no disks detected.' }

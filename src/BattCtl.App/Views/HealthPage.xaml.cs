@@ -54,7 +54,7 @@ public sealed partial class HealthPage : Page
 
     private void DiskStatus_ThemeChanged(FrameworkElement sender, object args)
     {
-        if (sender is TextBlock { DataContext: DiskRow disk } label)
+        if (sender.DataContext is DiskRow disk)
         {
             var key = disk.Severity switch
             {
@@ -65,7 +65,14 @@ public sealed partial class HealthPage : Page
             };
             if (Application.Current.Resources.TryGetValue(key, out var resource) && resource is Brush brush)
             {
-                label.Foreground = brush;
+                if (sender is TextBlock label)
+                {
+                    label.Foreground = brush;
+                }
+                else if (sender is ProgressBar bar)
+                {
+                    bar.Foreground = brush;
+                }
             }
         }
     }

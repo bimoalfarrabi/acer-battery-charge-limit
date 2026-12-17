@@ -272,6 +272,7 @@ public sealed class MainViewModel : ObservableObject
                 RaisePropertyChanged(nameof(DisksSummaryText));
                 RaisePropertyChanged(nameof(WorstDiskStatus));
                 RaisePropertyChanged(nameof(HottestDiskTempText));
+            RaisePropertyChanged(nameof(StorageSummaryText));
             }
         }
     }
@@ -312,6 +313,23 @@ public sealed class MainViewModel : ObservableObject
 
     private static string TemperatureText(double? value) => value is double c ? $"{c:0.#} °C" : UnknownValue;
     public string HottestDiskTempText => TemperatureText(Disks.Max(disk => disk.TemperatureC));
+    public string StorageSummaryText
+    {
+        get
+        {
+            var summary = DisksSummaryText;
+            if (Disks.Any(disk => disk.TemperatureC.HasValue))
+            {
+                summary += $" · Hottest drive: {HottestDiskTempText}";
+            }
+            if (Disks.Max(disk => disk.EffectiveUsagePercent) is int usage)
+            {
+                summary += Disks.Count > 1 ? $" · Fullest drive: {usage}% used" : $" · {usage}% used";
+            }
+            return summary;
+        }
+    }
+
     public static string DiskTemperatureText(DiskInfo disk) => TemperatureText(disk.TemperatureC);
     public static string DiskSizeText(DiskInfo disk) => (disk.EffectiveSizeGb ?? disk.SizeGb) is var sz && sz is > 0 ? $"{sz:#,0.##} GB" : UnknownValue;
     public static string DiskHoursText(DiskInfo disk) => disk.PowerOnHours is >= 0 ? $"{disk.PowerOnHours:N0}" : UnknownValue;
@@ -2708,6 +2726,9 @@ public sealed class DiskRow
         Temperature = MainViewModel.DiskTemperatureText(disk);
         Hours = MainViewModel.DiskHoursText(disk);
         Size = MainViewModel.DiskSizeText(disk);
+        Health = disk.EffectiveHealthPercent;
+        Usage = disk.EffectiveUsagePercent;
+        HealthLabel = disk.HealthPercent.HasValue ? "Health" : "Est. health";
     }
 
     public string Model { get; }
@@ -2716,4 +2737,13 @@ public sealed class DiskRow
     public string Temperature { get; }
     public string Hours { get; }
     public string Size { get; }
+    private int? Health { get; }
+    private int? Usage { get; }
+    public string HealthLabel { get; }
+    public bool HasHealth => Health.HasValue;
+    public bool HasUsage => Usage.HasValue;
+    public double HealthValue => Health ?? 0;
+    public double UsageValue => Usage ?? 0;
+    public string HealthPercentText => HasHealth ? $"{Health}%" : "—";
+    public string UsagePercentText => HasUsage ? $"{Usage}%" : "—";
 }

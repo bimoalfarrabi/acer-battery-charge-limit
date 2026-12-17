@@ -213,7 +213,8 @@
                     </Grid.ColumnDefinitions>
                     <StackPanel Spacing="4">
                         <TextBlock Text="Storage" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-                        <TextBlock Style="{StaticResource BodySecondaryTextBlockStyle}" TextWrapping="Wrap"><Run Text="{x:Bind ViewModel.DisksSummaryText, Mode=OneWay}" /><Run Text=" · Hottest drive: " /><Run Text="{x:Bind ViewModel.HottestDiskTempText, Mode=OneWay}" /></TextBlock>
+                        <TextBlock Style="{StaticResource BodySecondaryTextBlockStyle}" TextWrapping="Wrap"
+                                   Text="{x:Bind ViewModel.StorageSummaryText, Mode=OneWay}" />
                     </StackPanel>
                     <HyperlinkButton Grid.Column="1" Content="View health" VerticalAlignment="Center" Click="OpenHealth_Click" />
                 </Grid>
