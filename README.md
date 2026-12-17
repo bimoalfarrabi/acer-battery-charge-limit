@@ -1,18 +1,18 @@
 # acer-battery-charge-limit
 
-Control the Acer **Battery Charge Limit** (80% "health mode") -- turn it on/off and read
-its state **without** the buggy Acer Care Center UI.
+Control Acer firmware features without the buggy Care Center UI: **battery charge limit** (80% health mode), **battery calibration**, **dedicated GPU** on/off, **gaming performance** (power mode Quiet / Default / Extreme per AC/DC context), **fan control** (Auto / Max / Custom per AC/DC, Custom 20-100% per fan), and **storage health** (model, firmware, masked serial, temperature, power-on hours, health percent, usage percent).
 
 Acer Care Center sometimes hangs at *"still initializing"* (notably after hibernate/resume),
 which makes the battery-limit toggle unusable. The limit itself is a firmware/EC flag exposed
-over WMI, so we can drive it directly and skip the UI entirely.
+over WMI, so we can drive it directly and skip the UI entirely. Gaming and disk health use
+the same worker and the same mailbox protocol.
 
 Two front ends ship here:
 
 | | |
 |---|---|
-| `battctl` | command line: `status` / `on` / `off` / `toggle` / `gpu:status` / `gpu:on` / `gpu:off` |
-| **Acer Battery** (`src/BattCtl.App`) | a Fluent WinUI 3 desktop app with a tray icon |
+| `battctl` | CLI: `status` / `on` / `off` / `toggle` / `gpu:status` / `gpu:on` / `gpu:off` / `calibration:status` / `calibration:off` / `gaming:status` / `gaming:mode:...` / `gaming:fan:...` / `disks:status` — gaming is per-context AC/DC; `disks:status` is read-only |
+| **Acer Battery** (`src/BattCtl.App`) | Fluent WinUI 3 desktop app with tray icon, Dashboard, Performance, Health, History, Settings, Services & Startup |
 
 Both talk to the same SYSTEM-scheduled-task worker, so neither can be broken by a hung
 Care Center.
@@ -30,12 +30,32 @@ Battery Charge Limit: set -> OFF (charges to 100%)
 A native WinUI 3 app in the Windows 11 Fluent style (Mica backdrop, Segoe UI Variable,
 Fluent card and spacing tokens), built as the replacement for Care Center's battery panel.
 
-- **Dashboard** -- a live battery reading (percentage, charge state, charge rate and time
-  remaining) that updates on its own, plus the 80% limit switch. A separate **Dedicated
-  GPU** card shows the NVIDIA dGPU state with the same optimistic toggle; turning it off
-  asks for an inline confirmation, and the card hides itself when the machine has no
-  dedicated GPU.
-- **Health** -- design vs full-charge capacity, wear, cycle count, voltage, charge rate.
+- **Dashboard** -- live battery reading (percentage, charge state, charge rate and time
+  remaining) that updates on its own, plus the 80% limit switch. **Dedicated GPU** card
+  shows the NVIDIA dGPU state with the same optimistic toggle; turning it off asks for
+  an inline confirmation, and the card hides itself when the machine has no dedicated GPU.
+  **Performance summary** card shows the active gaming context (AC charger / DC battery),
+  current power mode, fan mode, BatteryBoost / CoolBoost and a link to Performance.
+  **Storage summary** card shows worst status, hottest temperature, highest usage
+  percentage and a link to Health -> Storage health.
+
+- **Performance** -- new page. Two cards **On charger** and **On battery**, each:
+  power mode Quiet / Default / Extreme + fan mode Auto / Max / Custom. Custom exposes
+  two sliders CPU 20-100% / GPU 20-100% per context. Apply per context. Guard applies
+  only to the active context (AC and >=40% battery for firmware writes); inactive
+  context is saved-only and applied automatically within about a minute when the power
+  source changes (BattCtlPower task) and at boot/resume. Live monitoring rows:
+  CPU/GPU/system temperature, CPU/GPU fan RPM and percent, BatteryBoost, CoolBoost,
+  active context marker.
+
+- **Health** -- design vs full-charge capacity, wear, cycle count, voltage, charge rate,
+  detailed rows. **Gaming sensors** rows (CPU/GPU temp, fan RPM / percent) when present.
+  **Storage health** card: list of drives from worker schema 7 `disks` array, each with
+  model, firmware, masked serial (privacy), sizeGb, status Good/Warning/Bad/Unknown,
+  healthPercent with progress bar, usagePercent with progress bar (from
+  Win32_DiskPartition -> LogicalDisk totalBytes/freeBytes), temperatureC, powerOnHours,
+  InfoBar severity for warnings. Link from Dashboard storage summary jumps here.
+
 - **History** -- state-of-charge over 24 h, 7 d, 30 d, or 90 d, with charging,
   discharging, and AC-idle sessions. A SYSTEM scheduled task samples every five
   minutes, so history keeps recording while the app is closed. Data stays local and
@@ -201,20 +221,24 @@ If the in-app updater cannot run (for example, an older build), install the new
 ## Usage
 
 ```powershell
-battctl status     # show current state          (default)
-battctl on         # enable the 80% charge limit
-battctl off        # disable it (charge to 100%)
-battctl toggle     # flip the current state
-battctl gpu:status # dedicated GPU state
-battctl gpu:on     # enable the NVIDIA dGPU
-battctl gpu:off    # disable the NVIDIA dGPU (refused if it drives a display)
+battctl status            # show current limit (default)
+battctl on                # enable the 80% charge limit
+battctl off               # disable it (charge to 100%)
+battctl toggle            # flip the current state
+battctl gpu:status        # dedicated GPU state
+battctl gpu:on            # enable the NVIDIA dGPU
+battctl gpu:off           # disable the NVIDIA dGPU (refused if it drives a display)
 battctl calibration:status # show calibration support and both firmware bits
 battctl calibration:off    # stop a running calibration and restore the limit
 battctl gaming:status      # gaming mode/fan state + saved AC/DC preferences
 battctl gaming:mode:quiet  # mode now, saved for the current power context
-battctl gaming:mode:dc:quiet # save a mode for battery only (applied on unplug)
+battctl gaming:mode:ac:quiet  # save for AC only (applied on plug)
+battctl gaming:mode:dc:quiet  # save for DC/battery only (applied on unplug)
 battctl gaming:fan:custom:50:60 # custom fans now + saved for current context
 battctl gaming:fan:ac:max  # save max fans for the charger only
+battctl gaming:fan:dc:auto # save auto fans for battery
+battctl gaming:fan:ac:custom:40:60
+battctl disks:status       # storage health (read-only)
 ```
 
 `battctl gpu:off` refuses with exit `5` when the NVIDIA GPU is driving a display or
@@ -229,10 +253,16 @@ works whether calibration is running or not.
 one with `:ac:` / `:dc:` (`gaming:mode:dc:quiet`, `gaming:fan:ac:custom:50:60`)
 or omit it to mean the context active right now. Naming the inactive context
 only saves the preference; it is applied automatically within about a minute
-of plugging or unplugging (the `BattCtlPower` task) and at boot/resume.
-Changing the active context by hand still needs the charger plugged in and
-the battery at 40% or more (exit `5`); a saved preference applies on battery
-with no such guard.
+of plugging or unplugging (the `BattCtlPower` task, every minute) and at boot/resume
+(BattCtlResume also calls gamingapply). Changing the active context by hand still
+needs the charger plugged in and the battery at 40% or more (exit `5`); a saved
+preference for the inactive context applies on battery with no such guard.
+Custom fan values are two integers `20..100` inclusive: `custom:<cpu>:<gpu>`.
+
+`battctl disks:status` is read-only telemetry — never writes firmware. It returns the
+worker snapshot's `disks` array (schema 7): model, firmware, masked serial, sizeGb,
+status Good/Warning/Bad/Unknown, temperatureC, powerOnHours, healthPercent,
+totalBytes/freeBytes/usagePercent.
 
 `battctl on` and `battctl off` remember your choice in
 `C:\ProgramData\battctl\desired.txt`. The saved state is re-applied automatically after
@@ -245,14 +275,109 @@ Exit codes:
 |------|---------|
 | `0`  | success |
 | `1`  | WMI/provider failure |
-| `2`  | feature not present on this model (no `BatteryControl` instance), or no NVIDIA dGPU found for `gpu:*` |
+| `2`  | feature not present on this model (no `BatteryControl` instance), or no NVIDIA dGPU / no gaming interface / no disks telemetry path for that command |
 | `3`  | timed out waiting for the task (WMI provider stuck -- `schtasks /end /tn BattCtl`), or another battctl request held the mailbox |
 | `4`  | bad argument, or the tool is not installed |
-| `5`  | GPU command refused by a safety guard |
+| `5`  | refused by a safety guard: GPU would go dark, or gaming write needs AC + >=40% battery |
 | `6`  | calibration command refused (not supported, or a precondition failed; a refusal while a cycle is confirmed active) |
 | `10` | installer/update/uninstall blocked: a calibration cycle is confirmed active (guard and install scripts; not an Inno Setup exit code) |
 
 ## Dedicated GPU
+
+On an Optimus laptop the NVIDIA GPU can be turned off to save battery. The worker
+disables the display adapter through PnP (`Disable-PnpDevice`), so the Intel iGPU
+keeps driving the built-in panel and the change survives a reboot.
+
+```powershell
+battctl gpu:status   # Dedicated GPU: enabled -> NVIDIA GeForce RTX 3060 Laptop GPU
+battctl gpu:off      # disable the NVIDIA adapter
+battctl gpu:on       # enable it again
+```
+
+Safety rules, enforced by the worker:
+
+- `gpu:off` is refused (exit `5`) when the NVIDIA adapter is driving a display, or
+  when no other adapter is driving one. The screen can never go dark.
+- `gpu:on` is never refused; it is the way back.
+- Already-off / already-on is a no-op (exit `0`).
+- No GPU state is restored at boot. Windows persists the PnP state itself, and a
+  blind boot-time disable is the one case that could leave a machine with no
+  display.
+
+The desktop app shows the same control as a **Dedicated GPU** card on the
+Dashboard. Turning it off asks for an inline confirmation; the card hides itself
+when the machine has no dedicated GPU. Apps using NVIDIA (games, CUDA, video
+encode) lose the device while it is off, and monitors wired to the GPU stay dark.
+
+## Performance / Gaming
+
+Gaming performance (Acer `PredatorSense` / `Gaming` WMI) controls power mode and fan behavior.
+
+Modes: `quiet` (battery saver, 0), `default` (balanced, 1), `extreme` (performance/turbo, 4).
+Fan behaviors: `auto` (firmware-controlled), `max`/`turbo` (full speed), `custom:<cpu>:<gpu>`
+with both percents `20..100`. BatteryBoost and CoolBoost surface as read-only flags.
+
+Per-context:
+
+- Saved per context: `C:\ProgramData\battctl\gaming-mode-ac.txt`, `gaming-mode-dc.txt`,
+  `gaming-fan-ac.txt`, `gaming-fan-dc.txt`. Missing file means no preference.
+- Active context is inferred from telemetry `powerOnline`: AC when plugged, DC on battery,
+  unknown when power state is unknown (never guessed).
+- `gamingapply` action (BattCtlPower task every minute + BattCtlResume at boot/resume +
+  manual gaming commands) applies the active context's saved preferences. Inactive context
+  write is saved-only; active context firmware write needs AC + >=40% battery (exit 5 otherwise).
+- Snapshot schema 5 added `gaming` object (present / powerMode / batteryBoost / temps / fans).
+  Schema 6 added `desiredAcMode` / `desiredDcMode` / `desiredAcFan` / `desiredDcFan`
+  / `desiredAcFanCpu` / `desiredDcFanCpu` etc. / `powerContext`.
+
+CLI examples:
+
+```powershell
+battctl gaming:status
+battctl gaming:mode:ac:quiet
+battctl gaming:mode:dc:quiet
+battctl gaming:fan:ac:max
+battctl gaming:fan:ac:custom:40:60
+battctl gaming:fan:dc:auto
+```
+
+The app Performance page mirrors this with two cards On charger / On battery and live
+monitoring (CPU/GPU temp, RPM, percent, active context marker).
+
+## Disk Health
+
+`battctl disks:status` and the Health page show storage health from read-only WMI
+and Storage queries. No firmware write, never touches SMART write paths.
+
+Worker schema 7 `disks` array fields per drive:
+
+- Identity: `model`, `firmware` (firmware revision string), `serialMasked` — last 6 chars
+  visible, rest masked for privacy, never raw serial. `sizeGb` (decimal GB).
+- Status: `status` Good / Warning / Bad / Unknown, `healthPercent` (0-100, null if
+  unavailable), `temperatureC`, `powerOnHours` (POH).
+- Usage: `totalBytes`, `freeBytes`, `usagePercent` 0-100 from
+  `Win32_DiskPartition` -> `Win32_LogicalDisk` mapping for fixed NTFS partitions.
+  System/reserved partitions excluded for stability.
+
+Telemetry fallback chain:
+
+1. `MSStorageDriver_FailurePredictStatus` (MSStorageDriver) for overall predict-failure
+   and overall health bins Good/Warning/Bad from status codes.
+2. SMART attributes: 194 Temperature_C, 9 Power_On_Hours — via `MSStorageDriver_FailurePredictData`
+   or `MSStorageDriver_ATAPISMartData` vendor-specific bytes.
+3. `Get-StorageReliabilityCounter` / `Get-PhysicalDisk` for health percent, temperature,
+   power-on hours, and model when WMI is sparse.
+4. `Win32_DiskDrive` + partition mapping for size, model, firmware, serial (masked only).
+
+The desktop app renders this as a Storage health card in Health page: list of drives,
+status badge, health percent bar, usage percent bar, temp/POH/size, masked serial,
+InfoBar severity when any drive is Warning/Bad. Dashboard's Storage summary shows worst
+status, hottest temperature, highest usage percent with a navigation link.
+
+Inspired by CrystalDiskInfo (MIT) display conventions (health percent, temperature,
+GOOD/BAD labels) without copying code.
+
+## Battery history
 
 On an Optimus laptop the NVIDIA GPU can be turned off to save battery. The worker
 disables the display adapter through PnP (`Disable-PnpDevice`), so the Intel iGPU
@@ -438,7 +563,7 @@ some Predator models. Reports for other models are welcome.
 .\uninstall.cmd        # one UAC prompt
 ```
 
-Removes the three scheduled tasks (`BattCtl`, `BattCtlResume`, `BattCtlHistory`),
+Removes the scheduled tasks (`BattCtl`, `BattCtlResume`, `BattCtlPower`, `BattCtlHistory`),
 `C:\Program Files\battctl`, `C:\Program Files\BattCtl.App`, the Start Menu shortcut,
 and the launch-at-login entry for every user profile. `C:\ProgramData\battctl`,
 including the battery history, is kept unless you pass `-RemoveData`.
