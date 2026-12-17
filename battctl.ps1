@@ -22,6 +22,7 @@ $gamingCustomOk = $gamingCustomMatch.Success -and
     [int]$gamingCustomMatch.Groups[3].Value -ge 20 -and [int]$gamingCustomMatch.Groups[3].Value -le 100
 if (-not $gamingCustomOk -and @('status', 'on', 'off', 'toggle', 'gpu:status', 'gpu:on', 'gpu:off',
         'calibration:status', 'calibration:off',
+        'disks:status',
         'gaming:status', 'gaming:mode:quiet', 'gaming:mode:default', 'gaming:mode:extreme',
         'gaming:mode:ac:quiet', 'gaming:mode:ac:default', 'gaming:mode:ac:extreme',
         'gaming:mode:dc:quiet', 'gaming:mode:dc:default', 'gaming:mode:dc:extreme',
@@ -29,7 +30,7 @@ if (-not $gamingCustomOk -and @('status', 'on', 'off', 'toggle', 'gpu:status', '
         'gaming:fan:ac:auto', 'gaming:fan:ac:max',
         'gaming:fan:dc:auto', 'gaming:fan:dc:max') -notcontains $Command) {
     [Console]::Error.WriteLine("battctl: unknown command '$Command'.")
-    [Console]::Error.WriteLine('usage: battctl [status|on|off|toggle|gpu:status|gpu:on|gpu:off|calibration:status|calibration:off|gaming:status|gaming:mode:quiet|gaming:mode:default|gaming:mode:extreme|gaming:mode:ac:<quiet|default|extreme>|gaming:mode:dc:<quiet|default|extreme>|gaming:fan:auto|gaming:fan:max|gaming:fan:custom:<cpu>:<gpu>|gaming:fan:ac:auto|max|custom:<cpu>:<gpu>|gaming:fan:dc:auto|max|custom:<cpu>:<gpu>]')
+    [Console]::Error.WriteLine('usage: battctl [status|on|off|toggle|gpu:status|gpu:on|gpu:off|calibration:status|calibration:off|disks:status|gaming:status|gaming:mode:quiet|gaming:mode:default|gaming:mode:extreme|gaming:mode:ac:<quiet|default|extreme>|gaming:mode:dc:<quiet|default|extreme>|gaming:fan:auto|gaming:fan:max|gaming:fan:custom:<cpu>:<gpu>|gaming:fan:ac:auto|max|custom:<cpu>:<gpu>|gaming:fan:dc:auto|max|custom:<cpu>:<gpu>]')
     exit 4
 }
 

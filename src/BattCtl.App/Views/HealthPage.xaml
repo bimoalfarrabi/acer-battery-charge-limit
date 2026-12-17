@@ -1,6 +1,7 @@
 <Page
     x:Class="BattCtl.App.Views.HealthPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:vm="using:BattCtl.App.ViewModels"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
     <Page.Resources>
@@ -14,7 +15,7 @@
     <ScrollViewer>
         <StackPanel x:Name="HealthRoot" Padding="24" Spacing="20">
 
-            <TextBlock Text="Battery health" Style="{ThemeResource TitleTextBlockStyle}" />
+            <TextBlock Text="Health" Style="{ThemeResource TitleTextBlockStyle}" />
 
             <StackPanel x:Name="HealthContent" Spacing="20"
                         Visibility="{x:Bind ViewModel.ShowContent, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
@@ -98,6 +99,52 @@
                     </StackPanel>
                 </Border>
             </StackPanel>
+
+            <Border Style="{StaticResource CardBorderStyle}">
+                <StackPanel Spacing="8">
+                    <TextBlock Text="Storage health" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                    <TextBlock x:Name="NoDrivesText" Text="No drives reported" Style="{StaticResource BodySecondaryTextBlockStyle}" />
+                    <ItemsControl ItemsSource="{x:Bind ViewModel.DiskRows, Mode=OneWay}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:DiskRow">
+                                <StackPanel Spacing="8" Padding="0,12,0,4" BorderThickness="0,1,0,0"
+                                            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                                    <Grid ColumnSpacing="12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{x:Bind Model}" TextWrapping="Wrap"
+                                                   Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                        <TextBlock Grid.Column="1" Text="{x:Bind Status}"
+                                                   Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                                   Loaded="DiskStatus_Loaded" ActualThemeChanged="DiskStatus_ThemeChanged" />
+                                    </Grid>
+                                    <Grid ColumnSpacing="12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Spacing="2">
+                                            <TextBlock Text="Temperature" Style="{StaticResource CaptionSecondaryTextBlockStyle}" TextWrapping="Wrap" />
+                                            <TextBlock Text="{x:Bind Temperature}" Typography.NumeralAlignment="Tabular" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1" Spacing="2">
+                                            <TextBlock Text="Power-on hours" Style="{StaticResource CaptionSecondaryTextBlockStyle}" TextWrapping="Wrap" />
+                                            <TextBlock Text="{x:Bind Hours}" Typography.NumeralAlignment="Tabular" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2" Spacing="2">
+                                            <TextBlock Text="Size" Style="{StaticResource CaptionSecondaryTextBlockStyle}" TextWrapping="Wrap" />
+                                            <TextBlock Text="{x:Bind Size}" Typography.NumeralAlignment="Tabular" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Grid>
+                                </StackPanel>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </Border>
 
             <!-- Battery calibration. Lives outside HealthContent so an engaged
                  cycle keeps its Stop affordance reachable even when battery

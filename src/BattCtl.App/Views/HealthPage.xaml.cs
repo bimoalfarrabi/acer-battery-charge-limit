@@ -29,6 +29,7 @@ public sealed partial class HealthPage : Page
         _wasEngaged = ViewModel.CalibrationEngaged;
         ViewModel.ValuesUpdated += UpdateValues;
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
+        SyncStorage();
         UpdateValues();
         SyncInfoBar();
     }
@@ -44,6 +45,28 @@ public sealed partial class HealthPage : Page
         if (ViewModel.CalibrationEngaged)
         {
             ApplyStepperBrushes(ViewModel.CalibrationPhaseStep);
+        }
+    }
+
+    private void SyncStorage() => NoDrivesText.Visibility = ViewModel.HasDisks ? Visibility.Collapsed : Visibility.Visible;
+
+    private void DiskStatus_Loaded(object sender, RoutedEventArgs e) => DiskStatus_ThemeChanged((FrameworkElement)sender, e);
+
+    private void DiskStatus_ThemeChanged(FrameworkElement sender, object args)
+    {
+        if (sender is TextBlock { DataContext: DiskRow disk } label)
+        {
+            var key = disk.Severity switch
+            {
+                InfoBarSeverity.Success => "SystemFillColorSuccessBrush",
+                InfoBarSeverity.Warning => "SystemFillColorCautionBrush",
+                InfoBarSeverity.Error => "SystemFillColorCriticalBrush",
+                _ => "TextFillColorSecondaryBrush"
+            };
+            if (Application.Current.Resources.TryGetValue(key, out var resource) && resource is Brush brush)
+            {
+                label.Foreground = brush;
+            }
         }
     }
 
@@ -74,6 +97,10 @@ public sealed partial class HealthPage : Page
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         var name = e.PropertyName;
+        if (string.IsNullOrEmpty(name) || name == nameof(MainViewModel.HasDisks))
+        {
+            SyncStorage();
+        }
 
         if (string.IsNullOrEmpty(name) || name == nameof(MainViewModel.HasError))
         {

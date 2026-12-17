@@ -240,7 +240,7 @@ public sealed partial class DashboardPage : Page
         ViewModel.DismissGpuMessage();
     }
 
-    private void ViewCalibration_Click(object sender, RoutedEventArgs e)
+    private void OpenHealth_Click(object sender, RoutedEventArgs e)
     {
         App.MainWindow?.NavigateTo(typeof(BattCtl.App.Views.HealthPage));
     }

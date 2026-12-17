@@ -593,7 +593,55 @@ Design consequences — the UI must not treat ~1 s as instant:
   an "Updated HH:mm:ss" caption — the values themselves are the freshness
   signal.
 
+## Disk health (schema 7)
+
+Per CrystalDiskInfo reference (~/Koding/CrystalDiskInfo9_9_5Src) — only generic SMART / SPTI / NVMe concepts reused, no C++ code copied.
+
+### Snapshot schema 7
+Top-level `disks` array, may be 0-length. Each entry:
+
+```
+{
+  model: string|null,
+  firmware: string|null,
+  serial: string|null (masked ****+last4, privacy),
+  sizeGb: double|null,
+  status: "good"|"warning"|"bad"|"unknown",
+  temperatureC: int|null,
+  powerOnHours: int|null,
+  interfaceType: string|null,  // e.g. IDE, SCSI, USB
+  mediaType: string|null,      // e.g. Fixed hard disk media / SSD
+  healthReason: string|null    // PredictFailure reason or error count
+}
+```
+
+Unknown = null, never 0/"".
+
+### Sources (Windows, SYSTEM worker)
+Order of fallback for health:
+
+1. `root/wmi:MSStorageDriver_FailurePredictStatus` — `PredictFailure` bool + `Reason` int.
+   Mapping: `PredictFailure==false` → `good`, `true && Reason==0` → `warning`, `true && Reason!=0` → `bad`. Reason preserved in `healthReason`. See `Get-DiskHealthState`.
+
+2. Temperature / Power-On Hours:
+   - Preferred: `Get-PhysicalDisk | Get-StorageReliabilityCounter` (`Temperature`, `PowerOnHours`, `ReadErrorsTotal`).
+     Presence of read errors upgrades `unknown` → `warning` with reason.
+   - Fallback: `root/wmi:MSStorageDriver_FailurePredictData.VendorSpecific` byte parse — SMART attr 194 (0xC2) raw0 = temp C, attr 9 (0x09) 3-byte LE = power-on hours. Inspired by CDI's ATA SMART attribute table but implemented as lightweight scan, no USB/RAID pass-through in v1.
+   - Filters: temp outside -40..120 → null, POH >500k → null.
+
+3. Identity: `Win32_DiskDrive` (Model, FirmwareRevision, SerialNumber, Size, InterfaceType, MediaType) sorted by `Index`. Serial masked to ****LAST4 for privacy in snapshot; UI lane may mask further.
+
+### Matching heuristic
+Index heuristic: `PhysicalDriveN` ↔ `Win32_DiskDrive.Index==N` ↔ `FailurePredict*` array order ↔ `StorageReliabilityCounter` order. Not perfect for USB/RAID; those are out-of-scope for v1 and will surface as `unknown` or missing. Documented as best-effort.
+
+### Commands
+- `disks:status` — SYSTEM worker only (mailbox+direct), human line per disk: `Model [****1234] 476.94GB good 42C POH:1234h`. Never throws — empty list → "No physical disks found."
+
+### Error handling
+`Get-DisksSnapshot` never throws outward; per-drive try/catch → unknown entry. Empty physical drives → `disks=[]`. `Get-DisksStatusLine` never throws. Snapshot stays valid if SMART query fails.
+
 ## Project layout
+
 
 ```
 src/BattCtl.App/

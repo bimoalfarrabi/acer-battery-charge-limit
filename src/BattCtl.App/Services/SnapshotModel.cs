@@ -28,11 +28,83 @@ public sealed class Snapshot
     [JsonPropertyName("gaming")]
     public GamingInfo? Gaming { get; set; }
 
+    [JsonPropertyName("disks")]
+    public List<DiskInfo>? Disks { get; set; }
+
     [JsonPropertyName("restoreLog")]
     public List<RestoreLogEntry>? RestoreLog { get; set; }
 
     [JsonPropertyName("installedAt")]
     public string? InstalledAt { get; set; }
+}
+
+public sealed class DiskInfo
+{
+    [JsonPropertyName("model")]
+    public string? Model { get; set; }
+
+    [JsonPropertyName("firmware")]
+    public string? Firmware { get; set; }
+
+    // Legacy name used by current worker; keep reading either "serial" or masked.
+    [JsonPropertyName("serial")]
+    public string? Serial { get; set; }
+
+    [JsonPropertyName("serialMasked")]
+    public string? SerialMasked { get; set; }
+
+    [JsonPropertyName("sizeGb")]
+    public double? SizeGb { get; set; }
+
+    [JsonPropertyName("sizeBytes")]
+    public long? SizeBytes { get; set; }
+
+    [JsonPropertyName("status")]
+    public string? Status { get; set; }
+
+    [JsonPropertyName("health")]
+    public string? Health { get; set; }
+
+    [JsonPropertyName("temperatureC")]
+    public double? TemperatureC { get; set; }
+
+    [JsonPropertyName("powerOnHours")]
+    public long? PowerOnHours { get; set; }
+
+    [JsonPropertyName("interfaceType")]
+    public string? InterfaceType { get; set; }
+
+    [JsonPropertyName("mediaType")]
+    public string? MediaType { get; set; }
+
+    [JsonPropertyName("healthReason")]
+    public string? HealthReason { get; set; }
+
+    [JsonPropertyName("reason")]
+    public string? Reason { get; set; }
+
+    // Normalized view for the UI: status, masked serial, sizeGb derived.
+    public string? EffectiveStatus => string.IsNullOrWhiteSpace(Status) ? Health : Status;
+    public string? EffectiveSerial => SerialMasked ?? Serial;
+    public double? EffectiveSizeGb
+    {
+        get
+        {
+            if (SizeGb is not null)
+            {
+                return SizeGb;
+            }
+
+            if (SizeBytes is long bytes and > 0)
+            {
+                return bytes / (1024.0 * 1024 * 1024);
+            }
+
+            return null;
+        }
+    }
+
+    public string? EffectiveHealthReason => HealthReason ?? Reason;
 }
 
 public sealed class BatteryInfo

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BattCtl.App.Services;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml.Controls;
 
 namespace BattCtl.App.ViewModels;
 
@@ -259,8 +260,62 @@ public sealed class MainViewModel : ObservableObject
     public Snapshot? Snapshot
     {
         get => _snapshot;
-        private set => SetProperty(ref _snapshot, value);
+        private set
+        {
+            if (SetProperty(ref _snapshot, value))
+            {
+                Disks = value?.Disks?.OfType<DiskInfo>().ToArray() ?? Array.Empty<DiskInfo>();
+                DiskRows = Disks.Select(disk => new DiskRow(disk)).ToArray();
+                RaisePropertyChanged(nameof(DiskRows));
+                RaisePropertyChanged(nameof(Disks));
+                RaisePropertyChanged(nameof(HasDisks));
+                RaisePropertyChanged(nameof(DisksSummaryText));
+                RaisePropertyChanged(nameof(WorstDiskStatus));
+                RaisePropertyChanged(nameof(HottestDiskTempText));
+            }
+        }
     }
+
+    public IReadOnlyList<DiskInfo> Disks { get; private set; } = Array.Empty<DiskInfo>();
+    public IReadOnlyList<DiskRow> DiskRows { get; private set; } = Array.Empty<DiskRow>();
+    public bool HasDisks => Disks.Count > 0;
+
+    public static string DiskStatusText(DiskInfo? disk) => (disk?.EffectiveStatus ?? disk?.Status) switch
+    {
+        "good" => "Good",
+        "warning" => "Caution",
+        "bad" => "Bad",
+        _ => "Unknown"
+    };
+
+    public static InfoBarSeverity DiskSeverity(DiskInfo? disk) => (disk?.EffectiveStatus ?? disk?.Status) switch
+    {
+        "good" => InfoBarSeverity.Success,
+        "warning" => InfoBarSeverity.Warning,
+        "bad" => InfoBarSeverity.Error,
+        _ => InfoBarSeverity.Informational
+    };
+
+    private IEnumerable<IGrouping<InfoBarSeverity, DiskInfo>> DiskGroups =>
+        Disks.GroupBy(DiskSeverity).OrderByDescending(group => group.Key switch
+        {
+            InfoBarSeverity.Error => 3,
+            InfoBarSeverity.Warning => 2,
+            InfoBarSeverity.Informational => 1,
+            _ => 0
+        });
+
+    public InfoBarSeverity WorstDiskStatus => DiskGroups.FirstOrDefault()?.Key ?? InfoBarSeverity.Informational;
+    public string DisksSummaryText => HasDisks
+        ? string.Join(", ", DiskGroups.Select(group => $"{group.Count()} {DiskStatusText(group.First())}"))
+        : "No drives reported";
+
+    private static string TemperatureText(double? value) => value is double c ? $"{c:0.#} °C" : UnknownValue;
+    public string HottestDiskTempText => TemperatureText(Disks.Max(disk => disk.TemperatureC));
+    public static string DiskTemperatureText(DiskInfo disk) => TemperatureText(disk.TemperatureC);
+    public static string DiskSizeText(DiskInfo disk) => (disk.EffectiveSizeGb ?? disk.SizeGb) is var sz && sz is > 0 ? $"{sz:#,0.##} GB" : UnknownValue;
+    public static string DiskHoursText(DiskInfo disk) => disk.PowerOnHours is >= 0 ? $"{disk.PowerOnHours:N0}" : UnknownValue;
+    public static string DiskModelText(DiskInfo disk) => string.IsNullOrWhiteSpace(disk.Model) ? UnknownValue : disk.Model.Trim();
 
     public bool HasSnapshot => _snapshot is not null;
 
@@ -2641,4 +2696,24 @@ public sealed class MainViewModel : ObservableObject
             _ => exception.Message
         };
     }
+}
+
+public sealed class DiskRow
+{
+    public DiskRow(DiskInfo disk)
+    {
+        Model = MainViewModel.DiskModelText(disk);
+        Status = MainViewModel.DiskStatusText(disk);
+        Severity = MainViewModel.DiskSeverity(disk);
+        Temperature = MainViewModel.DiskTemperatureText(disk);
+        Hours = MainViewModel.DiskHoursText(disk);
+        Size = MainViewModel.DiskSizeText(disk);
+    }
+
+    public string Model { get; }
+    public string Status { get; }
+    public InfoBarSeverity Severity { get; }
+    public string Temperature { get; }
+    public string Hours { get; }
+    public string Size { get; }
 }

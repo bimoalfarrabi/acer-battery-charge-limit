@@ -79,7 +79,7 @@
                                        TextWrapping="Wrap" />
                             <Button Content="View calibration"
                                     HorizontalAlignment="Left"
-                                    Click="ViewCalibration_Click" />
+                                    Click="OpenHealth_Click" />
                         </StackPanel>
 
                         <Button Content="Check again"
@@ -203,6 +203,21 @@
                     </Border>
                 </Grid>
             </StackPanel>
+
+            <Border Style="{StaticResource CardBorderStyle}"
+                    Visibility="{x:Bind ViewModel.HasDisks, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Spacing="4">
+                        <TextBlock Text="Storage" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                        <TextBlock Style="{StaticResource BodySecondaryTextBlockStyle}" TextWrapping="Wrap"><Run Text="{x:Bind ViewModel.DisksSummaryText, Mode=OneWay}" /><Run Text=" · Hottest drive: " /><Run Text="{x:Bind ViewModel.HottestDiskTempText, Mode=OneWay}" /></TextBlock>
+                    </StackPanel>
+                    <HyperlinkButton Grid.Column="1" Content="View health" VerticalAlignment="Center" Click="OpenHealth_Click" />
+                </Grid>
+            </Border>
 
             <!-- Non-blocking refresh error when cached/last data is on screen -->
             <InfoBar x:Name="RefreshInfoBar"

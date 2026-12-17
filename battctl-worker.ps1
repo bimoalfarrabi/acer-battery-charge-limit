@@ -6,7 +6,8 @@ param(
         'gaming:mode:dc:quiet', 'gaming:mode:dc:default', 'gaming:mode:dc:extreme',
         'gaming:fan:auto', 'gaming:fan:max', 'gaming:fan:ac:auto', 'gaming:fan:ac:max',
         'gaming:fan:dc:auto', 'gaming:fan:dc:max', 'gaming:fan:custom:*', 'gaming:fan:ac:custom:*',
-        'gaming:fan:dc:custom:*')]
+        'gaming:fan:dc:custom:*',
+        'disks:status')]
     [string]$Action = ''
 )
 
@@ -1285,6 +1286,194 @@ function Get-BatteryTelemetry {
     return $battery
 }
 
+function Get-MaskedSerial {
+    param([string]$SerialNumber)
+    if ([string]::IsNullOrWhiteSpace($SerialNumber)) { return $null }
+    $s = $SerialNumber.Trim()
+    if ($s.Length -le 4) { return '****' }
+    $last4 = $s.Substring($s.Length - 4)
+    return '****' + $last4
+}
+
+function Get-DiskHealthState {
+    param(
+        [Nullable[bool]]$PredictFailure,
+        [string]$Reason
+    )
+    if ($PredictFailure -eq $true) {
+        if (-not [string]::IsNullOrWhiteSpace($Reason) -and $Reason -match '(?i)temp|heat|thermal') {
+            return 'warning'
+        }
+        return 'bad'
+    }
+    if ($PredictFailure -eq $false) { return 'good' }
+    if (-not [string]::IsNullOrWhiteSpace($Reason)) { return 'warning' }
+    return 'unknown'
+}
+
+function Get-DisksSnapshot {
+    # Never throws: every WMI/storage call is guarded, returns @()
+    # on failure so the worker + snapshot JSON stay well-formed.
+    $empty = @()
+    try {
+        $drivesRaw = $null
+        try { $drivesRaw = Get-WmiObject -Class Win32_DiskDrive -ErrorAction Stop } catch { $drivesRaw = $null }
+        $drives = @()
+        if ($null -ne $drivesRaw) {
+            if ($drivesRaw -is [Array]) { $drives = $drivesRaw } else { $drives = @($drivesRaw) }
+        }
+
+        $predList = @()
+        try { $predList = @(Get-WmiObject -Namespace root\wmi -Class MSStorageDriver_FailurePredictStatus -ErrorAction Stop) } catch { $predList = @() }
+        $dataList = @()
+        try { $dataList = @(Get-WmiObject -Namespace root\wmi -Class MSStorageDriver_FailurePredictData -ErrorAction Stop) } catch { $dataList = @() }
+
+        $relCounters = @()
+        try {
+            $phys = @()
+            try { $phys = @(Get-PhysicalDisk -ErrorAction Stop) } catch { $phys = @() }
+            foreach ($pd in $phys) {
+                try {
+                    $rc = Get-StorageReliabilityCounter -PhysicalDisk $pd -ErrorAction Stop
+                    if ($null -ne $rc) { $relCounters += $rc }
+                } catch { $null = $_ }
+            }
+        } catch { $null = $_; $relCounters = @() }
+
+        $result = @()
+        for ($idx = 0; $idx -lt $drives.Count; $idx++) {
+            try {
+                $dd = $drives[$idx]
+                $model = $null; try { $model = $dd.Model } catch { $null = $_; $model = $null }
+                $firmware = $null; try { $firmware = $dd.FirmwareRevision } catch { $null = $_; $firmware = $null }
+                $iface = $null; try { $iface = $dd.InterfaceType } catch { $null = $_; $iface = $null }
+                $media = $null; try { $media = $dd.MediaType } catch { $null = $_; $media = $null }
+                $serialRaw = $null; try { $serialRaw = $dd.SerialNumber } catch { $null = $_; $serialRaw = $null }
+                $size = $null; try { $size = $dd.Size } catch { $null = $_; $size = $null }
+                $deviceId = $null; try { $deviceId = $dd.DeviceID } catch { $null = $_; $deviceId = $null }
+                $pnpId = $null; try { $pnpId = $dd.PNPDeviceID } catch { $null = $_; $pnpId = $null }
+
+                $masked = $null
+                try { $masked = Get-MaskedSerial -SerialNumber $serialRaw } catch { $null = $_; $masked = $null }
+
+                $predictStatus = $null
+                $reasonCode = $null
+                if ($predList.Count -gt 0) {
+                    $candidate = $null
+                    if ($idx -lt $predList.Count) { $candidate = $predList[$idx] }
+                    if ($null -eq $candidate -and $predList.Count -eq $drives.Count) { $candidate = $predList[$idx] }
+                    if ($null -eq $candidate) {
+                        foreach ($pp in $predList) {
+                            try { if ($pp.InstanceName -like "*$($dd.Index)*") { $candidate = $pp; break } } catch { $null = $_ }
+                        }
+                    }
+                    if ($null -eq $candidate -and $predList.Count -gt 0) { $candidate = $predList[0] }
+                    if ($null -ne $candidate) {
+                        try { $predictStatus = [bool]$candidate.PredictFailure } catch { $null = $_; $predictStatus = $null }
+                        try { $reasonCode = [string]$candidate.Reason } catch { $null = $_; $reasonCode = $null }
+                    }
+                }
+
+                $tempC = $null
+                $poh = $null
+                try {
+                    $dataCandidate = $null
+                    if ($dataList.Count -gt 0) {
+                        if ($idx -lt $dataList.Count) { $dataCandidate = $dataList[$idx] }
+                        if ($null -eq $dataCandidate) { $dataCandidate = $dataList[0] }
+                    }
+                    if ($null -ne $dataCandidate -and $null -ne $dataCandidate.VendorSpecific) {
+                        $vs = $dataCandidate.VendorSpecific
+                        for ($off = 2; $off + 12 -le $vs.Length; $off += 12) {
+                            try {
+                                $attrId = [int]$vs[$off]
+                                if ($attrId -eq 0) { continue }
+                                if ($attrId -eq 194) {
+                                    try { $tempC = [int]$vs[$off + 5] } catch { $null = $_ }
+                                }
+                                if ($attrId -eq 9) {
+                                    try {
+                                        $h = ([int]$vs[$off + 5]) -bor ([int]$vs[$off + 6] -shl 8) -bor ([int]$vs[$off + 7] -shl 16)
+                                        $poh = $h
+                                    } catch { $null = $_ }
+                                }
+                            } catch { $null = $_ }
+                        }
+                    }
+                } catch { $null = $_ }
+
+                try {
+                    if ($null -ne $relCounters -and $relCounters.Count -gt 0) {
+                        $rcMatch = $null
+                        if ($idx -lt $relCounters.Count) { $rcMatch = $relCounters[$idx] }
+                        if ($null -eq $rcMatch) { $rcMatch = $relCounters[0] }
+                        if ($null -ne $rcMatch) {
+                            if ($null -eq $tempC) {
+                                try { if ($null -ne $rcMatch.Temperature) { $tempC = [int]$rcMatch.Temperature } } catch { $null = $_ }
+                            }
+                            if ($null -eq $poh) {
+                                try { if ($null -ne $rcMatch.PowerOnHours) { $poh = [int]$rcMatch.PowerOnHours } } catch { $null = $_ }
+                            }
+                        }
+                    }
+                } catch { $null = $_ }
+
+                $health = 'unknown'
+                try { $health = Get-DiskHealthState -PredictFailure $predictStatus -Reason $reasonCode } catch { $null = $_; $health = 'unknown' }
+
+                $entry = [ordered]@{
+                    index = $idx
+                    model = $model
+                    firmware = $firmware
+                    serial = $null
+                    serialMasked = $masked
+                    sizeBytes = $size
+                    sizeGb = $null
+                    status = $health
+                    health = $health
+                    temperatureC = $tempC
+                    powerOnHours = $poh
+                    interfaceType = $iface
+                    mediaType = $media
+                    healthReason = $reasonCode
+                    reason = $reasonCode
+                }
+                $result += $entry
+            } catch {
+                $null = $_
+                continue
+            }
+        }
+        return $result
+    } catch {
+        $null = $_
+        return $empty
+    }
+}
+
+function Get-DisksStatusLine {
+    param([array]$Disks)
+    if ($null -eq $Disks -or $Disks.Count -eq 0) { return 'Disks: no disks detected.' }
+    $parts = @()
+    foreach ($d in $Disks) {
+        try {
+            $m = $d.model
+            if ([string]::IsNullOrWhiteSpace($m)) { $m = 'Disk' + $d.index }
+            $h = $d.health
+            if ([string]::IsNullOrWhiteSpace($h)) { $h = 'unknown' }
+            $hUp = $h.ToUpper()
+            $t = ''
+            if ($null -ne $d.temperatureC) { $t = (' {0}C' -f $d.temperatureC) }
+            $s = ''
+            if ($null -ne $d.serialMasked) { $s = (' {0}' -f $d.serialMasked) }
+            $parts += ('{0} {1}{2}{3}' -f $m, $hUp, $t, $s)
+        } catch { $null = $_ }
+    }
+    if ($parts.Count -eq 0) { return 'Disks: no disks detected.' }
+    return ('Disks: {0} | {1}' -f $Disks.Count, ($parts -join '; '))
+}
+
+
 function Get-SnapshotJson([Nullable[bool]]$supported) {
     $desiredValue = $null
     try {
@@ -1339,7 +1528,7 @@ function Get-SnapshotJson([Nullable[bool]]$supported) {
 
     $battery = Get-BatteryTelemetry
     $snapshot = [ordered]@{
-        schema = 6
+        schema = 7
         limitOn = $limitOn
         desired = $desiredValue
         supported = $supportedValue
@@ -1347,6 +1536,7 @@ function Get-SnapshotJson([Nullable[bool]]$supported) {
         battery = $battery
         gpu = (Get-GpuSnapshotObject)
         gaming = (Get-GamingSnapshotObject)
+        disks = (Get-DisksSnapshot)
         restoreLog = $restoreEntries
         installedAt = $installedAt
     }
@@ -1917,7 +2107,8 @@ if ($directMode) {
            'gaming:mode:ac:extreme', 'gaming:mode:dc:quiet',
            'gaming:mode:dc:default', 'gaming:mode:dc:extreme',
            'gaming:fan:ac:auto', 'gaming:fan:ac:max',
-           'gaming:fan:dc:auto', 'gaming:fan:dc:max') -notcontains $command)) {
+           'gaming:fan:dc:auto', 'gaming:fan:dc:max',
+           'disks:status') -notcontains $command)) {
         Say 'ERROR: malformed request.'
         Emit $nonce 4
     }
@@ -2111,6 +2302,21 @@ if ($command -like 'gaming:*') {
 # Mailbox-only commands (the -Action ValidateSet deliberately stays without
 # them). Every branch below terminates via Emit/Direct-Exit, so a calibration
 # command can never fall through to the charge-limit write section.
+# ---------------- disks:status (read-only, before calibration) ----------------
+if ($command -eq 'disks:status') {
+    try {
+        $disks = Get-DisksSnapshot
+        $line = Get-DisksStatusLine -Disks $disks
+        if ($directMode) { Direct-Exit 0 $line }
+        Say $line
+        Emit $nonce 0
+    } catch {
+        if ($directMode) { Direct-Exit 1 $_.Exception.Message }
+        Say ('ERROR: ' + $_.Exception.Message)
+        Emit $nonce 1
+    }
+}
+
 if ($command -like 'calibration:*') {
     if ($command -eq 'calibration:status') {
         # Read-only: reports both bits, never refuses.
